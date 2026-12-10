@@ -1,0 +1,1394 @@
+<!doctype html>
+<html lang="en" class="h-full">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex, nofollow">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Which protein still works after heating?</title>
+<link rel="stylesheet" href="protein-heat.css">
+</head>
+<body class="h-full overflow-hidden bg-stage font-sans text-sm text-ink antialiased">
+
+<main id="lab" class="fixed inset-0 overflow-hidden [&>canvas]:block [&>canvas]:h-full [&>canvas]:w-full [&>canvas]:touch-none" aria-label="3D biofoundry: OT-2 liquid handler, PF400 arm, sealer, thermocycler, peeler and Hidex plate reader"></main>
+
+<header class="pointer-events-none fixed left-6 top-5 z-[5] max-w-sm rounded-xl bg-panel/85 px-4 py-3 backdrop-blur-sm">
+  <div id="kicker" class="eyebrow">Inside the biofoundry</div>
+  <h1 id="title" class="mt-1 text-xl font-medium leading-snug tracking-tight">Which protein still works after heating?</h1>
+  <div class="mt-2 flex items-center gap-2 text-xs text-quiet"><span>Plates left</span><span id="plates" class="flex gap-1"></span></div>
+</header>
+
+<div class="fixed bottom-5 left-6 right-[616px] z-[5] flex flex-col items-start gap-2">
+  <div class="max-w-xl rounded-xl border border-line bg-panel/95 px-4 py-2.5" aria-live="polite">
+    <div id="status" class="text-[15px]">Loading the biofoundry…</div>
+    <div id="status-detail" class="mt-0.5 text-xs text-quiet"></div>
+  </div>
+  <div class="flex flex-wrap items-center gap-1.5">
+    <button id="cam-cell" class="btn bg-panel/95 py-1.5 text-xs">Whole lab</button>
+    <button id="cam-plate" class="btn bg-panel/95 py-1.5 text-xs">Plate view</button>
+    <span id="plate-pick" class="hidden items-center gap-1.5"></span>
+    <span id="playback" class="hidden items-center gap-1.5">
+      <button id="pause" class="btn bg-panel/95 py-1.5 text-xs">Pause</button>
+      <button id="skip" class="btn bg-panel/95 py-1.5 text-xs">Skip to results</button>
+    </span>
+  </div>
+</div>
+
+<aside id="panel" class="fixed bottom-4 right-4 top-4 z-[6] flex w-[580px] flex-col rounded-2xl border border-line bg-panel shadow-2xl shadow-black/30" aria-label="Robot protocol">
+  <nav class="flex gap-1 border-b border-line p-2" role="tablist">
+    <button id="tab-protocol" role="tab" class="opt flex-1 py-1.5 text-sm" aria-pressed="true">Protocol</button>
+    <button id="tab-notebook" role="tab" class="opt flex-1 py-1.5 text-sm" aria-pressed="false">Notebook</button>
+  </nav>
+  <div id="panel-body" class="min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-3 [scrollbar-width:thin]"></div>
+  <footer id="panel-foot" class="border-t border-line p-3"></footer>
+</aside>
+
+<div id="modal" class="fixed inset-0 z-[20] hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title"></div>
+<div id="reveal" class="fixed inset-0 z-[15] hidden bg-[#0d1a20]"></div>
+<div id="load" class="fixed left-1/4 top-1/2 z-[4] max-w-sm rounded-lg border border-line bg-panel p-4 text-quiet" role="status">Loading the biofoundry…</div>
+<button id="logbtn" class="fixed bottom-1 left-6 z-[5] text-[10px] text-quiet/60 underline">Researcher log · download</button>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/loaders/GLTFLoader.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js"></script>
+<script src="workcell/engine.js"></script>
+<script src="workcell/models3d_bundle.js"></script>
+<script src="workcell/view3d.js"></script>
+<script src="prism-export.js"></script>
+<script src="prism-counts.js"></script>
+<script>
+(() => {
+'use strict';
+/* =====================================================================================
+ * Heat-test prototype
+ *   student layer:  two robot protocols (A, B) with four choice cards each; per row the student picks A,
+ *                   picks B, then taps Same or Different (checked against the plan). The pre-run question
+ *                   "What is your comparison testing?" puts the star on the row they name.
+ *   animation:      choices -> engine.js protocol text -> FoundrySim.run -> Bench3D (unmodified)
+ *   result model:   invented heat-survival model below (not part of the research engine)
+ *   reveal:         choices -> prism-export.js -> PRISM-format OT-2 protocols + MADSci workflow,
+ *                   with command counts measured offline by tools/ (see prism-counts.js)
+ * ===================================================================================== */
+const $ = id => document.getElementById(id);
+const S = window.FoundrySim, T = window.THREE, X = window.PrismExport;
+const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const num = v => Math.round(v).toLocaleString('en-US');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const clone = o => JSON.parse(JSON.stringify(o));
+
+/* ---------------------------------------------------------------- lesson content */
+const SIDES = ['A', 'B'];
+const SIDE_HEX = { A: '#c4b5fd', B: '#fde68a' };
+const WELLS = X.WELLS;
+const FACTORS = X.FACTORS;                      // protein, heat, heatMin, reagent
+const FACTOR = {
+  protein: { name: 'protein', template: 'add 10 µL protein from', opts: [['hot', 'Hot-spring microbe'], ['pond', 'Pond microbe']], stack: true, dot: { hot: 'bg-hot', pond: 'bg-pond' } },
+  heat:    { name: 'heat', template: 'heat the plate to', opts: [[25, '25 °C', 'room'], [70, '70 °C', 'very hot']] },
+  reagent: { name: 'glow reagent', template: 'add glow reagent', opts: [[10, '10 µL'], [20, '20 µL']], dot: { 10: 'bg-glow', 20: 'bg-glow' } },
+  heatMin: { name: 'heating time', template: 'heat for', opts: [[5, '5 min'], [15, '15 min']] },
+};
+const valueLabel = (f, v) => FACTOR[f].opts.find(o => o[0] === v)?.[1] ?? '___';
+const TESTING = { protein: 'Which microbe\'s protein works better', heat: 'Whether heat changes the glow', heatMin: 'Whether heating longer changes the glow', reagent: 'Whether more glow reagent makes more glow' };
+const PROTEIN = { hot: { long: "the hot-spring microbe's protein", lane: 'red', trough: 'red' }, pond: { long: "the pond microbe's protein", lane: 'blue', trough: 'blue' } };
+const PLATES = { 1: 3, 2: 3 };                  // plates per challenge
+// Challenge 2: the lab partners' test. Two things besides the protein differ, and together they make the pond
+// protein look better, against the hot-spring hunch.
+const PARTNERS = { A: { protein: 'hot', heat: 70, heatMin: 15, reagent: 10 }, B: { protein: 'pond', heat: 70, heatMin: 5, reagent: 20 } };
+const microbe = hex => `<g><rect x="-15" y="-8" width="30" height="16" rx="8" fill="${hex}" stroke="#12222b" stroke-width="1.5"/>
+  <circle cx="-5" cy="-1" r="2.2" fill="#fff"/><circle cx="5" cy="-1" r="2.2" fill="#fff"/><circle cx="-5" cy="-1" r="1" fill="#12222b"/><circle cx="5" cy="-1" r="1" fill="#12222b"/></g>`;
+const WELCOME = `<div class="mt-4 grid grid-cols-2 gap-3">
+  <figure class="rounded-xl border border-line bg-raised p-3">
+    <svg viewBox="0 0 160 100" class="w-full" role="img" aria-label="A microbe living in a steaming hot spring">
+      <path d="M56 46c-6-8 6-12 0-20M80 42c-6-8 6-12 0-20M104 46c-6-8 6-12 0-20" stroke="#eef4f4" stroke-width="3" fill="none" stroke-linecap="round" opacity=".6"/>
+      <ellipse cx="80" cy="74" rx="66" ry="22" fill="#e8a33d"/><ellipse cx="80" cy="74" rx="54" ry="17" fill="#f2d16b"/><ellipse cx="80" cy="74" rx="41" ry="12" fill="#3fb6c6"/>
+      <g transform="translate(80 74)">${microbe('#d8312b')}</g></svg>
+    <figcaption class="mt-2 text-[15px]"><span class="font-medium">Hot-spring microbe</span><br><span class="text-quiet">lives in a hot spring</span></figcaption>
+    <div class="mt-1 flex items-center gap-2 text-sm text-quiet"><span class="h-3 w-3 rounded-full bg-hot"></span>its protein: red trough</div>
+  </figure>
+  <figure class="rounded-xl border border-line bg-raised p-3">
+    <svg viewBox="0 0 160 100" class="w-full" role="img" aria-label="A microbe living in a cool pond with reeds">
+      <path d="M26 76V36M34 76V44M132 76V40" stroke="#7fae5a" stroke-width="3" stroke-linecap="round"/>
+      <rect x="23.5" y="32" width="5" height="13" rx="2.5" fill="#8a5a3c"/><rect x="129.5" y="36" width="5" height="13" rx="2.5" fill="#8a5a3c"/>
+      <ellipse cx="80" cy="74" rx="66" ry="22" fill="#2f6b5a"/><ellipse cx="80" cy="74" rx="54" ry="17" fill="#3f8f8a"/><ellipse cx="112" cy="70" rx="11" ry="4" fill="#7fae5a"/>
+      <g transform="translate(78 76)">${microbe('#2153cf')}</g></svg>
+    <figcaption class="mt-2 text-[15px]"><span class="font-medium">Pond microbe</span><br><span class="text-quiet">lives in a cool pond</span></figcaption>
+    <div class="mt-1 flex items-center gap-2 text-sm text-quiet"><span class="h-3 w-3 rounded-full bg-pond"></span>its protein: blue trough</div>
+  </figure></div>
+  <p class="mt-4 text-[15px]">Each microbe makes a protein. Your job: use the robots to find out.</p>
+  <p class="mt-2 text-sm text-quiet">True story: a protein from a Yellowstone hot-spring microbe is used in medical tests today.</p>`;
+
+// INVENTED teaching model (not a validated protein model): each protein loses activity above its own
+// breaking temperature, and loses more the longer it is heated (survival per 10 min of heating, compounded);
+// glow made = activity x glow reagent, read after a fixed 10 min wait.
+// Values are chosen so that (1) unheated, the pond protein is a bit brighter, (2) at 70 °C the hot-spring
+// protein clearly wins a fair test, and (3) a test that also changes heating time and reagent can reverse that
+// (the lab partners' test in challenge 2: hot-spring 15 min + 10 uL vs pond 5 min + 20 uL -> pond looks better).
+const MODEL = { hot: { base: 0.8, breaksAt: 85 }, pond: { base: 1.0, breaksAt: 66 }, spread: 5, waitScale: 20, yield: 0.9 };
+const survives = (p, T, min) => Math.pow(1 / (1 + Math.exp((T - MODEL[p].breaksAt) / MODEL.spread)), min / 10);
+function jitter(run, well) {                     // repeatable small well-to-well variation (about ±3 %), like real pipetting
+  let h = 2166136261; for (const c of `${run}:${well}`) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619) >>> 0; }
+  return 0.97 + 0.06 * (h % 1000) / 999;
+}
+function glowFor(s, run, well) {
+  const productUl = MODEL[s.protein].base * survives(s.protein, s.heat, s.heatMin) * s.reagent * (1 - Math.exp(-X.WAIT_MIN / MODEL.waitScale)) * MODEL.yield * jitter(run, well);
+  return S.readWell({ fluorescein: productUl, water: X.FINAL_UL - productUl }, 'fluorescence');   // the research engine's reader model
+}
+
+/* ---------------------------------------------------------------- the student-facing robot code */
+function kidCode(side) {
+  const w = WELLS[side];
+  return [
+    { n: 1, t: 'load plate on deck slot 1' }, { n: 2, t: 'load tips on slot 7' }, { n: 3, t: 'load troughs on slot 3' },
+    { n: 4, t: 'pick up new tip' }, { n: 5, t: `add buffer to ${w[0]}` }, { n: 6, t: `add buffer to ${w[1]}` }, { n: 7, t: `add buffer to ${w[2]}` }, { n: 8, t: 'drop tip' },
+    { n: 9, card: 'protein' },
+    { n: 10, t: 'move plate to sealer' }, { n: 11, t: 'seal plate' }, { n: 12, t: 'move plate to thermocycler' },
+    { n: 13, card: 'heat' }, { n: 14, card: 'heatMin' },
+    { n: 15, t: 'move plate to peeler' }, { n: 16, t: 'peel off seal' }, { n: 17, t: 'move plate to robot deck' },
+    { n: 18, card: 'reagent' },
+    { n: 19, t: 'wait 10 min for the glow' }, { n: 20, t: 'move plate to reader' }, { n: 21, t: 'close reader lid' }, { n: 22, t: 'read glow of each well' },
+    { n: 23, t: 'open reader lid' }, { n: 24, t: 'move plate to robot deck' }, { n: 25, t: 'save readings' },
+  ];
+}
+function blocks() {                              // [{locked: [lines]} | {card: factor, n}]
+  const out = []; let cur = null;
+  for (const l of kidCode('A')) {
+    if (l.card) { cur = null; out.push({ card: l.card, n: l.n }); }
+    else { if (!cur) { cur = { locked: [] }; out.push(cur); } cur.locked.push(l.n); }
+  }
+  return out;
+}
+const BLOCKS = blocks();
+
+/* ---------------------------------------------------------------- state and logging */
+const emptyPlan = () => ({ A: { protein: null, heat: null, heatMin: null, reagent: null }, B: { protein: null, heat: null, heatMin: null, reagent: null } });
+const st = {
+  plan: emptyPlan(),
+  labels: {},          // factor -> 'same' | 'diff'
+  wrong: {},           // factor -> hint text, when a label does not match the plan
+  star: null,          // set from the pre-run answer to "What is your comparison testing?"
+  locked: false,       // true while a pre-run question is open: the protocol can be read, not changed
+  showCode: false,     // results view: full protocol shown under the summary
+  phase: 'design',     // design | running | results | done
+  tab: 'protocol',
+  expanded: {},        // block index -> true
+  runs: [],
+  finished: false,
+  challenge: 1,        // 1: own design; 2: fix the lab partners' test (optional, after challenge 1 is done)
+  partners: null,      // the lab partners' result, shown in challenge 2
+  c2: {},              // challenge 2 answers
+  measures: {},        // pre/post knowledge, design task, mapping, ratings (see "study measures")
+  phases: [],          // phase start times, ms since load
+  stage: 'pre',        // resume point: pre | challenge-1 | post | end-choice | challenge-2 | done (README section 4)
+};
+const runsNow = () => st.runs.filter(r => r.challenge === st.challenge);
+const platesLeft = () => PLATES[st.challenge] - runsNow().length;
+const t0 = performance.now(), LOG = [];
+const LOG_CAP = 4000;
+let logTruncated = false;
+const MILESTONES = new Set(['phase', 'run-complete', 'results-answers', 'popup-answer', 'ratings', 'knowledge', 'design-task', 'star', 'c2-diagnose', 'c2-why', 'end-choice', 'session-end']);
+function log(type, data) {
+  if (LOG.length >= LOG_CAP) { logTruncated = true; return; }
+  LOG.push({ t: Math.round(performance.now() - t0), type, ...(data ? { data } : {}) });
+  host.dirty = true;
+  if (MILESTONES.has(type)) queueMicrotask(postState);
+}
+const attn = {}; let lastMove = performance.now(), lastRegion = 'lab';
+function region(el) { return el?.closest?.('#modal') ? 'popup' : el?.closest?.('#reveal') ? 'reveal' : el?.closest?.('#panel') ? 'panel' : 'lab'; }
+document.addEventListener('pointermove', e => {
+  const now = performance.now(), r = region(e.target);
+  if (now - lastMove < 5000) attn[lastRegion] = (attn[lastRegion] || 0) + (now - lastMove);   // pointer dwell: a proxy, not gaze
+  lastMove = now; lastRegion = r;
+}, { passive: true });
+document.addEventListener('visibilitychange', () => log('visibility', { state: document.visibilityState }));
+$('logbtn').onclick = () => {
+  const blob = new Blob([JSON.stringify(serializeState(), null, 2)], { type: 'application/json' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'heat-test-session.json'; a.click();
+};
+
+/* ---------------------------------------------------------------- host bridge (iEduBiofoundry activity runner) */
+// Inside the learning sandbox this page runs in the runner's iframe, which owns the Visit, the Attempt
+// and the take-home Artifact (learning-sandbox-activity-runner.component.ts; README.md section 4):
+//   page -> host  boop:ready · boop:state {state} · boop:artifact {title, payload}
+//   host -> page  boop:restore {state, config} · boop:requestState · boop:requestSnapshot
+// Opened directly there is no host: the page starts fresh and shows the researcher download link.
+const EMBEDDED = window.parent !== window;
+const QS_EARLY = new URLSearchParams(location.search);
+const STATE_SCHEMA = 'protein-heat-1';
+const host = { dirty: false, lastPost: 0, started: false, restore: null };
+host.restored = new Promise(resolve => { host.resolveRestore = resolve; });
+function serializeState() {
+  return JSON.parse(JSON.stringify({
+    schema: STATE_SCHEMA, instrument: INSTRUMENT, session: SESSION, formOrder: FORM_ORDER, measuresOn: MEASURES,
+    stage: st.stage, challenge: st.challenge, plan: st.plan, runs: st.runs.map(r => ({ ...r, events: undefined })),
+    measures: st.measures, partners: st.partners, c2: st.c2, phases: st.phases, pointerDwellMs: attn,
+    log: LOG, logTruncated, savedAt: new Date().toISOString(),
+  }));
+}
+// Nothing is posted until the page has decided between a fresh start and a resume, so an early save can
+// never overwrite the Attempt being restored.
+function postState() {
+  if (!host.started) return;
+  host.dirty = false; host.lastPost = performance.now();
+  if (EMBEDDED) window.parent.postMessage({ type: 'boop:state', state: serializeState() }, location.origin);
+  else saveLocal();
+}
+
+/* ---------------------------------------------------------------- standalone data safety (no host) */
+// Without the sandbox there is no server. The record is kept in this browser's localStorage as the kid
+// plays (same milestones and 15 s throttle as the host saves), so a closed or crashed tab loses nothing,
+// and it is downloaded as a JSON file when the kid taps a button on an "All done" screen (end of
+// challenge 1, and end of challenge 2). `?recover=1` downloads or deletes everything kept on this
+// computer. None of this runs inside the sandbox, where the Attempt state is the record.
+const LOCAL_KEY = 'protein-heat:session:';
+const RECOVER = !EMBEDDED && QS_EARLY.has('recover');
+function saveLocal() {
+  if (EMBEDDED) return;                          // in the sandbox the Attempt state is the record; nothing on the device
+  try { localStorage.setItem(LOCAL_KEY + SESSION, JSON.stringify(serializeState())); }
+  catch { /* storage full or blocked: the end-of-phase download still has everything */ }
+}
+function downloadJson(name, data) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+  a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+const fileStamp = () => new Date().toISOString().replace(/[-:]/g, '').slice(0, 13);   // 20261210T1027 (UTC)
+function downloadRecord(tag) {
+  if (EMBEDDED) return;
+  const name = `heat-test-${fileStamp()}-${SESSION.slice(0, 8)}-${tag}.json`;
+  log('auto-download', { tag, name });
+  saveLocal();
+  downloadJson(name, serializeState());
+}
+async function showRecover() {
+  $('load').classList.add('hidden');
+  for (;;) {
+    const keys = Object.keys(localStorage).filter(k => k.startsWith(LOCAL_KEY)).sort();
+    const records = keys.map(k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } }).filter(Boolean);
+    const c = await ask({ id: 'recover', kicker: 'Researcher · this computer', layout: 'row',
+      title: `${records.length} saved session${records.length === 1 ? '' : 's'} on this computer.`,
+      options: [{ value: 'download', label: 'Download all' }, { value: 'delete', label: 'Delete all' }] });
+    if (c.value === 'download' && records.length) downloadJson(`heat-test-${fileStamp()}-all-${records.length}-sessions.json`, records);
+    if (c.value === 'delete' && records.length) {
+      const sure = await ask({ id: 'recover-delete', kicker: 'Researcher · this computer', layout: 'row',
+        title: `Delete ${records.length} saved session${records.length === 1 ? '' : 's'} from this computer? Download them first. This cannot be undone.`,
+        options: [{ value: 'yes', label: 'Delete' }, { value: 'no', label: 'Keep them' }] });
+      if (sure.value === 'yes') keys.forEach(k => localStorage.removeItem(k));
+    }
+  }
+}
+setInterval(() => { if (host.dirty && performance.now() - host.lastPost > 15000) postState(); }, 5000);
+if (EMBEDDED) {
+  window.addEventListener('message', event => {
+    if (event.source !== window.parent || event.origin !== location.origin) return;
+    const d = event.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.type === 'boop:restore') { if (!host.restore) { host.restore = { state: d.state ?? null, config: d.config ?? {} }; host.resolveRestore(host.restore); } }
+    else if (d.type === 'boop:requestState') { host.started = true; postState(); }
+    else if (d.type === 'boop:requestSnapshot') postSnapshot();
+  });
+}
+// The host answers boop:ready once the Attempt has loaded. Without a host (or if it never answers, e.g.
+// the learn API is unreachable) the page starts fresh after a short wait rather than hanging.
+function hostRestore() {
+  if (!EMBEDDED) return Promise.resolve({ state: null, config: {} });
+  window.parent.postMessage({ type: 'boop:ready' }, location.origin);
+  return Promise.race([host.restored, sleep(6000).then(() => ({ state: null, config: {}, timedOut: true }))]);
+}
+
+/* ---------------------------------------------------------------- design logic */
+const chosen = s => FACTORS.every(f => st.plan[s][f] != null);
+const allChosen = () => SIDES.every(chosen);
+const truth = f => st.plan.A[f] === st.plan.B[f] ? 'same' : 'diff';
+const diffs = plan => FACTORS.filter(f => plan.A[f] !== plan.B[f]);
+const rowChosen = f => st.plan.A[f] != null && st.plan.B[f] != null;
+const allLabelled = () => FACTORS.every(f => st.labels[f] && st.labels[f] === truth(f));
+const designReady = () => allChosen() && allLabelled();
+function hintFor(f) {
+  const a = valueLabel(f, st.plan.A[f]), b = valueLabel(f, st.plan.B[f]);
+  return a === b ? `Look again: A and B both say ${a}.` : `Look again: A says ${a}. B says ${b}.`;
+}
+function choose(side, f, v) {
+  if (st.phase !== 'design' || st.locked) return;
+  st.plan[side][f] = v;
+  log('choose', { side, factor: f, value: v });
+  delete st.wrong[f];                                                              // the hint was about the old choice
+  if (st.labels[f] && st.labels[f] !== truth(f)) delete st.labels[f];             // the plan changed under the label
+  aimAt(f);
+  renderPanel();
+}
+// A wrong mark is not kept: both buttons stay unselected, the pair wiggles and a "Look again" note appears.
+// Nothing about the check uses = / ≠ or a colour, so it cannot be read as a Same or Different mark.
+function mark(f, kind) {
+  if (st.phase !== 'design' || st.locked || !rowChosen(f)) return;
+  const ok = kind === truth(f);
+  log('label', { factor: f, label: kind, correct: ok });
+  if (ok) { st.labels[f] = kind; delete st.wrong[f]; } else { delete st.labels[f]; st.wrong[f] = hintFor(f); }
+  renderPanel();
+  if (!ok && !reduceMotion) requestAnimationFrame(() => document.querySelector(`[data-marks="${f}"]`)?.classList.add('animate-shake'));
+}
+
+/* ---------------------------------------------------------------- 3D view, camera and animation queue */
+const emptyDisp = () => ({ plate: {}, tip: null, plate_at: 'deck', tips_used: [], sealed: false, tips_dropped: 0 });
+let disp = emptyDisp(), view = null, light = 'room', queue = [], frameId = 0, last = 0, paused = false, run = null;
+const glowOf = new WeakMap();
+const SPEED = 1.5;                               // playback is fixed at 1.5x for the study
+function tw(dur, fn, end) { queue.push({ dur: reduceMotion ? Math.min(dur, 60) : dur, t: 0, fn, end }); }
+function frame(now) {
+  frameId = 0; const dt = last ? Math.min(64, now - last) : 16; last = now;
+  let budget = dt * SPEED;
+  while (queue.length && budget > 0 && !paused) {
+    const q = queue[0], need = q.dur * (1 - q.t), use = Math.min(budget, need);
+    q.t = Math.min(1, q.t + use / q.dur); q.fn(q.t); budget -= use;
+    if (q.t >= 1) { queue.shift(); q.end?.(); }
+  }
+  if (tag.focus === 'arm' || tag.all) followTags();
+  view?.render();
+  if (queue.length && !paused) kick(); else last = 0;
+}
+function kick() { if (!frameId && !paused) frameId = requestAnimationFrame(frame); }
+
+// The renderer hands its camera to OrbitControls; capture it there (view3d.js stays unmodified).
+let cam3 = null;
+if (T?.OrbitControls) { const Base = T.OrbitControls; T.OrbitControls = function (camera, dom) { cam3 = camera; return new Base(camera, dom); }; }
+const PANEL_W = 596;
+function frameViewport() {        // centre every camera preset in the area left of the panel
+  if (!cam3) return;
+  const r = $('lab').getBoundingClientRect();
+  cam3.setViewOffset(r.width, r.height, PANEL_W / 2, 0, r.width, r.height);
+  cam3.updateProjectionMatrix(); view?.render();
+}
+// Bench3D's named presets fly for 650 ms on their own timer; a pose set during a flight would be overwritten,
+// so every camera move goes through cam(), which waits out any flight still in progress.
+let flyUntil = 0, camTimer = 0;
+function cam(apply) {
+  clearTimeout(camTimer);
+  const wait = flyUntil - performance.now();
+  if (wait > 0) camTimer = setTimeout(apply, wait + 30); else apply();
+}
+function preset(name) { cam(() => { view.setCam(name); flyUntil = performance.now() + 680; }); }
+function platePos() { const c = new T.Vector3(); view.debug.plate.getWorldPosition(c); return c; }
+// Oblique and below the OT-2 gantry beam (about 0.2 m above the plate), so the beam never hides the plate.
+const PLATE = { py: -0.25, pz: 0.19, ty: 0.01 };
+function plateCam() { if (!view?.debug.plate) return; cam(() => { const c = platePos(); view.camPose([c.x, c.y + PLATE.py, c.z + PLATE.pz], [c.x, c.y + PLATE.ty, c.z]); }); log('camera', { view: 'plate' }); }
+// Wider: tips, troughs and plate in one frame, for the liquid-handling steps.
+function deckCam() { if (!view?.debug.plate) return; cam(() => { const c = platePos(); view.camPose([c.x + DECK.dx, c.y + DECK.py, c.z + DECK.pz], [c.x + DECK.dx, c.y + DECK.ty, c.z]); }); log('camera', { view: 'deck' }); }
+const DECK = { dx: -0.09, py: -0.6, pz: 0.34, ty: 0.04 };
+// The whole OT-2 (gantry, troughs, tips, plate), for the liquid-handling steps of a run.
+const LH = { dx: -0.06, py: -0.95, pz: 0.62, ty: 0.06, tz: 0.08 };
+function lhCam() { if (!view?.debug.plate) return; cam(() => { const c = platePos(); view.camPose([c.x + LH.dx, c.y + LH.py, c.z + LH.pz], [c.x + LH.dx, c.y + LH.ty, c.z + LH.tz]); }); log('camera', { view: 'lh' }); }
+function labCam() { focusTag(null); cam(() => view?.camPose([0.25, -2.7, 2.35], [0.12, -0.05, 0.1])); log('camera', { view: 'lab' }); }
+// The thermocycler seen from behind and to the right, so the parked PF400 arm is not between it and the camera.
+// Framed views of each instrument, from the side away from the PF400 arm, wide enough to show the whole machine
+// and its tag (the simulator's own presets for these are very close and at awkward angles).
+// Instrument centres (metres, measured from the scene's bounding boxes) and the direction the camera looks from.
+const frame3 = (c, dir, dist) => { const n = Math.hypot(...dir); return { pos: c.map((v, i) => +(v + dir[i] / n * dist).toFixed(3)), target: c }; };
+const POSES = {
+  thermo: { pos: [0.6, 0.08, 0.98], target: [0.14, 0.5, 0.14] },
+  sealer: frame3([0.066, -0.68, 0.2], [0.45, -1, 1.05], 1.75),
+  peeler: frame3([-0.4, -0.57, 0.18], [-0.45, -1, 1.05], 1.7),
+  reader: frame3([-0.4, 0.54, 0.16], [-0.75, -0.55, 1.1], 1.7),
+  whole:  { pos: [0.25, -2.7, 2.35], target: [0.12, -0.05, 0.1] },
+};
+const THERMO = POSES.thermo;
+function poseCam(k) { const p = POSES[k]; cam(() => view?.camPose(p.pos, p.target)); log('camera', { view: k }); }
+function thermoCam() { poseCam('thermo'); }
+const CAM_OF_FACTOR = { protein: 'deck', heat: 'thermo', heatMin: 'thermo', reagent: 'deck' };
+function aimAt(f) {
+  if (!view || run) return;
+  const v = CAM_OF_FACTOR[f];
+  if (v === 'plate') plateCam(); else if (v === 'deck') deckCam(); else if (v === 'thermo') thermoCam(); else preset(v);
+  focusTag(v === 'thermo' ? 'thermo' : 'lh');
+  log('camera', { view: v, from: f });
+}
+function setLight(l) { light = l; view?.refresh(); kick(); }
+
+// Instrument tags: 3D sprites (not HTML overlays) that stay the same size on screen at any zoom. One shows for the
+// instrument that is working (or that the camera is aimed at while choosing), one for the instrument under the pointer.
+const TAGS = {
+  lh:     { name: 'Liquid handler', role: 'moves liquids', fromPlate: [-0.07, 0.12, 0.13] },   // just above the troughs and plate
+  arm:    { name: 'Robot arm', role: 'carries the plate', followPlate: 0.2 },                  // rides along with the plate
+  sealer: { name: 'Sealer', role: 'seals the plate', at: [0.066, -0.68, 0.52] },
+  thermo: { name: 'Thermocycler', role: 'heats the plate', at: [0.16, 0.5, 0.36] },
+  peeler: { name: 'Peeler', role: 'takes the seal off', at: [-0.4, -0.57, 0.46] },
+  reader: { name: 'Plate reader', role: 'measures the glow', at: [-0.4, 0.54, 0.42] },
+  picker: { name: 'Colony picker', role: 'not used today', at: [0.8, 0.68, 0.5] },
+};
+const TAG_OF = { tips: 'lh', reservoir: 'lh', plate: 'lh', trash: 'lh', arm: 'arm', picker: 'picker', sealer: 'sealer', peeler: 'peeler', thermocycler: 'thermo', reader: 'reader' };
+const TAG_H = 0.034;                             // screen-relative height
+const tag = { sprites: {}, focus: null, hover: null, all: false };
+let sceneRoot = null;
+function addTags() {
+  sceneRoot = view.debug.plate; if (!sceneRoot) return; while (sceneRoot.parent) sceneRoot = sceneRoot.parent;
+  for (const [k, t] of Object.entries(TAGS)) {
+    const c = document.createElement('canvas'); c.width = 440; c.height = 120; const g = c.getContext('2d');
+    g.fillStyle = 'rgba(23,39,47,.9)'; g.beginPath(); g.roundRect(4, 4, 432, 112, 24); g.fill();
+    g.strokeStyle = 'rgba(188,234,203,.85)'; g.lineWidth = 4; g.stroke();
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillStyle = '#eef4f4'; g.font = '600 44px system-ui, sans-serif'; g.fillText(t.name, 220, 44);
+    g.fillStyle = '#c9d6db'; g.font = '36px system-ui, sans-serif'; g.fillText(t.role, 220, 88);
+    const sp = new T.Sprite(new T.SpriteMaterial({ map: new T.CanvasTexture(c), depthTest: false, sizeAttenuation: false }));
+    sp.center.set(0.5, 0); sp.scale.set(TAG_H * 440 / 120, TAG_H, 1);
+    if (t.fromPlate) { const c = platePos(); sp.position.set(c.x + t.fromPlate[0], c.y + t.fromPlate[1], c.z + t.fromPlate[2]); }
+    else if (t.at) sp.position.set(...t.at); sp.renderOrder = 10; sp.visible = false;
+    sceneRoot.add(sp); tag.sprites[k] = sp;
+  }
+}
+function paintTags() {
+  let changed = false;
+  for (const [k, sp] of Object.entries(tag.sprites)) { const on = tag.all || k === tag.focus || k === tag.hover; if (sp.visible !== on) { sp.visible = on; changed = true; } }
+  if (changed) view?.render();
+}
+function focusTag(k) { tag.focus = k; followTags(); paintTags(); }
+function followTags() {                          // the arm's tag follows the plate it is carrying
+  const sp = tag.sprites.arm; if (!sp?.visible && tag.focus !== 'arm' && !tag.all) return;
+  const c = platePos(); sp.position.set(c.x, c.y, c.z + TAGS.arm.followPlate);
+}
+// Hover: raycast the simulator's own device groups (the same ones its click-to-inspect uses).
+const hoverRay = T ? new T.Raycaster() : null;
+let hoverT = 0;
+$('lab').addEventListener('pointermove', e => {
+  const now = performance.now(); if (!cam3 || !sceneRoot || now - hoverT < 90) return; hoverT = now;
+  const r = $('lab').getBoundingClientRect();
+  hoverRay.setFromCamera(new T.Vector2((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1), cam3);
+  let found = null;
+  for (const hit of hoverRay.intersectObjects(sceneRoot.children, true)) { let o = hit.object; while (o && !o.userData.device) o = o.parent; if (o) { found = o.userData.device; break; } }
+  const k = found === 'plate' ? null : found && TAGS[found] ? found : null;
+  if (k !== tag.hover) { tag.hover = k; paintTags(); }
+}, { passive: true });
+$('lab').addEventListener('pointerleave', () => { if (tag.hover) { tag.hover = null; paintTags(); } });
+
+// Rings and letters on the real plate mark where A and B go (3D objects, not an HTML overlay).
+const markers = { A: [], B: [] };
+function showMarkers(sides) { for (const s of SIDES) markers[s].forEach(o => { o.visible = sides.includes(s); }); view?.render(); }
+function addPlateMarkers() {
+  const plate = view.debug.plate; if (!plate) return;
+  const label = (txt, hex) => {
+    const c = document.createElement('canvas'); c.width = c.height = 128; const g = c.getContext('2d');
+    g.fillStyle = hex; g.beginPath(); g.arc(64, 64, 56, 0, 7); g.fill();
+    g.fillStyle = '#12222b'; g.font = 'bold 84px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(txt, 64, 70);
+    const s = new T.Sprite(new T.SpriteMaterial({ map: new T.CanvasTexture(c), depthTest: false }));
+    s.scale.set(0.011, 0.011, 1); s.renderOrder = 10; return s;
+  };
+  for (const side of SIDES) {
+    const mat = new T.MeshBasicMaterial({ color: SIDE_HEX[side] });
+    let cx = 0;
+    for (const w of WELLS[side]) {
+      const [r, c] = S.parseWell(w), x = (c - 5.5) * 0.009, y = (3.5 - r) * 0.009;
+      const ring = new T.Mesh(new T.TorusGeometry(0.0043, 0.0007, 8, 28), mat);
+      ring.position.set(x, y, 0.0156); plate.add(ring); markers[side].push(ring); cx += x / 3;
+    }
+    const s = label(side, SIDE_HEX[side]); s.position.set(cx, (3.5 - 3) * 0.009 + 0.012, 0.024); plate.add(s); markers[side].push(s);
+  }
+  view.render();
+}
+
+/* ---------------------------------------------------------------- hidden pipeline 1: choices -> engine protocol text */
+// Proteins sit in the red (hot-spring) and blue (pond) troughs, the glow reagent in the yellow-green trough, buffer in water.
+function compilePlate(plan, sides) {
+  const lines = [], meta = [], waitsAfter = {};
+  const add = (text, m) => { lines.push(text); meta.push(m); };
+  for (const s of sides) {
+    const buf = X.bufferUl(plan[s].reagent);
+    add('pick up tip', { side: s, kid: 4, what: 'buffer' });
+    add(`aspirate ${buf * 3} uL from water`, { side: s, kid: 5, what: 'buffer' });
+    add(`dispense ${buf} uL into ${WELLS[s].join(' ')}`, { side: s, kid: 5, what: 'buffer', perWell: true });
+    add('drop tip', { side: s, kid: 8, what: 'buffer' });
+  }
+  for (const s of sides) for (const w of WELLS[s]) {
+    const p = plan[s].protein, m = { side: s, kid: 9, what: PROTEIN[p].long };
+    add('pick up tip', m); add(`aspirate ${X.PROTEIN_UL} uL from ${PROTEIN[p].lane}`, m); add(`dispense ${X.PROTEIN_UL} uL into ${w}`, m); add('drop tip', m);
+  }
+  const { heat, heatMin } = plan[sides[0]];                                        // one program per plate
+  add('move plate to sealer', { kid: 10 }); add('seal plate', { kid: 11 }); add('move plate to thermocycler', { kid: 12 });
+  add(`incubate plate at ${heat} c for ${heatMin} min`, { kid: 13, heat, heatMin });
+  add('move plate to peeler', { kid: 15 }); add('peel plate', { kid: 16 }); add('move plate to deck', { kid: 17 });
+  for (const s of sides) for (const w of WELLS[s]) {
+    const m = { side: s, kid: 18, what: 'glow reagent' };
+    add('pick up tip', m); add(`aspirate ${plan[s].reagent} uL from fluorescein`, m); add(`dispense ${plan[s].reagent} uL into ${w}`, m); add('drop tip', m);
+  }
+  waitsAfter[lines.length] = { minutes: X.WAIT_MIN, sides };
+  add('move plate to reader', { kid: 20 }); add('read plate fluorescence', { kid: 22 }); add('move plate to deck', { kid: 24 });
+  return { text: lines.join('\n'), lines, meta, waitsAfter };
+}
+function playlist(plan) {
+  const groups = X.plates(plan);
+  const items = [];
+  groups.forEach((g, gi) => {
+    const c = compilePlate(plan, g.sides), res = S.run(c.text);
+    if (res.halted) throw new Error(res.halted.message || 'The robot stopped.');
+    if (gi > 0) items.push({ type: 'swap', plate: g.n });
+    res.events.forEach((ev, i) => {
+      items.push({ type: 'event', ev, m: c.meta[ev.line - 1] || {}, plate: g.n });
+      const nextLine = res.events[i + 1]?.line;
+      if (nextLine !== ev.line && c.waitsAfter[ev.line]) items.push({ type: 'wait', ...c.waitsAfter[ev.line], plate: g.n });
+    });
+    items.at(-1).final = true; items.at(-1).finalState = res.events.at(-1).state;
+  });
+  return { groups, items };
+}
+
+/* ---------------------------------------------------------------- running the plan */
+const CAM_FOR = { tips: 'lh', reservoir: 'lh', plate: 'lh', trash: 'lh', arm: 'whole', sealer: 'sealer', thermocycler: 'thermo', peeler: 'peeler', reader: 'reader' };
+const PROBES = [
+  { factor: 'heat', at: it => it.type === 'event' && it.ev.action === 'incubate', q: 'Do A and B get the same heat?' },
+  { factor: 'reagent', at: it => it.type === 'event' && it.ev.action === 'dispense' && it.m.what === 'glow reagent', q: 'Do A and B get the same amount of glow reagent?' },
+  { factor: 'heatMin', at: it => it.type === 'event' && it.ev.action === 'incubate', q: 'Do A and B heat for the same time?' },
+];
+async function startRun() {
+  if (!designReady() || st.locked) return;
+  const plan = JSON.parse(JSON.stringify(st.plan)), n = st.runs.length + 1;
+  // Pop-ups before the run, beside the protocol: what the comparison tests (this places the star), then a prediction.
+  st.locked = true; renderAll();
+  const note = 'Your protocol is on the right →';
+  const testing = await ask({ id: 'testing', kicker: 'Before the robot starts', title: 'What is your comparison testing?', place: 'lab', note,
+    options: [...FACTORS.map(f => ({ value: f, label: TESTING[f] })), { value: 'unsure', label: "I'm not sure" }] });
+  st.star = FACTORS.includes(testing.value) ? testing.value : null;
+  log('star', { factor: st.star, isDifferent: st.star ? truth(st.star) === 'diff' : null });
+  renderPanel();
+  // Prediction on the first run of each challenge only (for the surprise analysis); no confidence question.
+  const predict = runsNow().length ? null : await ask({ id: 'prediction', kicker: 'Make a guess', title: 'Which side will glow more?', layout: 'row', place: 'lab', note,
+    options: [{ value: 'A', label: 'A', swatch: SIDE_HEX.A }, { value: 'B', label: 'B', swatch: SIDE_HEX.B }, { value: 'same', label: 'About the same' }] });
+  st.locked = false;
+  let pl;
+  try { pl = playlist(plan); } catch (e) { say('The robot could not run this plan.', e.message); log('run-failed', { error: e.message }); renderAll(); return; }
+  const probe = PROBES[(n - 1) % PROBES.length];
+  run = { n, plan, labels: { ...st.labels }, star: st.star, testing, predict, ...pl, i: -1, plate: 1, probe, probeIndex: pl.items.findIndex(probe.at),
+          answered: null, done: false, autoCam: true, plateStates: {}, started: performance.now() };
+  log('run-start', { run: n, plan, labels: st.labels, star: st.star, diffs: diffs(plan), plates: pl.groups.length, testing: testing.value, prediction: predict?.value ?? null });
+  disp = emptyDisp(); queue = []; paused = false; last = 0;
+  setLight('room'); view.snap(); showMarkers(pl.groups[0].sides); st.phase = 'running'; st.tab = 'protocol';
+  $('playback').classList.replace('hidden', 'flex'); $('plate-pick').classList.replace('flex', 'hidden'); $('pause').textContent = 'Pause';
+  renderAll(); next();
+}
+function next() {
+  if (!run || run.done || run.waiting) return;
+  run.i++;
+  if (run.i >= run.items.length) return finishRun();
+  const it = run.items[run.i];
+  if (run.i === run.probeIndex && !run.answered) { run.i--; return showProbe(); }
+  run.cur = it;
+  if (it.type === 'swap') {
+    run.plate = it.plate;
+    say(`Plate 1 is done. The thermocycler heats the whole plate the same way, so side B needs its own plate.`, 'A new plate goes on the robot deck.');
+    tw(1600, () => {}, () => { disp = emptyDisp(); view.snap(); showMarkers(run.groups.find(g => g.n === it.plate).sides); next(); }); renderRunPanel(); kick(); return;
+  }
+  if (it.type === 'wait') {
+    say(`Waiting ${it.minutes} min so the glow can build up.`, 'Time is sped up.');
+    if (run.autoCam && run.cam !== 'plate') { run.cam = 'plate'; plateCam(); }
+    focusTag('lh');
+    tw(1800, () => {}, () => next()); renderRunPanel(); kick(); return;
+  }
+  const ev = it.ev;
+  say(kidSay(it), [run.groups.length > 1 ? `Plate ${run.plate}.` : 'Your protocol is running.', ev.action === 'incubate' ? 'Time is sped up.' : ''].filter(Boolean).join(' '));
+  if (run.autoCam && CAM_FOR[ev.target] && CAM_FOR[ev.target] !== run.cam) { run.cam = CAM_FOR[ev.target]; if (run.cam === 'lh') lhCam(); else if (POSES[run.cam]) poseCam(run.cam); else preset(run.cam); }
+  focusTag(TAG_OF[ev.target] || null);
+  renderRunPanel();
+  view.queueEvent(ev, () => { disp = ev.state; }, () => { if (it.final) run.plateStates[it.plate] = it.finalState; next(); });
+  kick();
+}
+function kidSay(it) {
+  const ev = it.ev, m = it.m;
+  if (ev.kind === 'error') return 'The robot stopped: ' + ev.say;
+  switch (ev.action) {
+    case 'pick_up_tip': return `Side ${m.side}: grabbing a fresh tip.`;
+    case 'drop_tip': return 'The used tip goes in the trash.';
+    case 'aspirate': return `Side ${m.side}: drawing up ${m.what}.`;
+    case 'dispense': return `Side ${m.side}: adding ${m.what} to ${ev.where}.`;
+    case 'move_plate': return { sealer: 'The arm carries the plate to the sealer.', thermocycler: 'The arm carries the plate to the thermocycler.', peeler: 'The arm carries the plate to the peeler.', deck: 'The arm puts the plate back on the robot deck.', reader: 'The arm carries the plate to the reader.' }[ev.where] || ev.say;
+    case 'seal_plate': return 'Sealing the plate so nothing dries out.';
+    case 'incubate': return `The thermocycler heats the plate to ${m.heat} °C for ${m.heatMin} minutes.`;
+    case 'peel_plate': return 'Peeling off the seal.';
+    case 'read_plate': return 'The reader shines blue light and measures the glow.';
+  }
+  return ev.say;
+}
+async function showProbe() {
+  run.waiting = true;
+  const f = run.probe.factor, same = run.plan.A[f] === run.plan.B[f];
+  log('probe-shown', { factor: f });
+  const a = await ask({ id: `probe-${f}`, kicker: 'Robot check-in', title: run.probe.q, layout: 'row', light: true,
+    options: [{ value: 'same', label: 'Same' }, { value: 'diff', label: 'Different' }] });
+  const correct = (a.value === 'same') === same;
+  run.answered = { factor: f, answer: a.value, correct, ms: a.ms };
+  log('probe-answer', run.answered);
+  const A = valueLabel(f, run.plan.A[f]), B = valueLabel(f, run.plan.B[f]);
+  await ask({ id: `probe-${f}-feedback`, kicker: 'Robot check-in', light: true, title: same ? `Same: A and B both get ${A}.` : `Different: A gets ${A}, B gets ${B}.`,
+    options: [{ value: 'ok', label: 'Keep going' }], layout: 'row' });
+  run.waiting = false; next();
+}
+function finishRun() {
+  run.done = true; queue = []; focusTag(null);
+  $('playback').classList.replace('flex', 'hidden');
+  // Readings come from the teaching model, using the research engine's reader for the glow-to-number step.
+  const values = {};
+  for (const s of SIDES) for (const w of WELLS[s]) values[s + ':' + w] = glowFor(run.plan[s], run.n, w);
+  const avg = s => WELLS[s].reduce((a, w) => a + values[s + ':' + w], 0) / 3;
+  const rec = { n: run.n, challenge: st.challenge, plan: run.plan, labels: run.labels, star: run.star, diffs: diffs(run.plan), plates: run.groups.length,
+                values, avg: { A: avg('A'), B: avg('B') }, testing: run.testing.value, prediction: run.predict?.value ?? null,
+                probe: run.answered, skipped: !!run.skipped, ms: Math.round(performance.now() - run.started) };
+  st.runs.push(rec);
+  log('run-complete', { run: rec.n, avg: rec.avg, skipped: rec.skipped });
+  for (const g of run.groups) if (!run.plateStates[g.n]) run.plateStates[g.n] = run.items.filter(i => i.plate === g.n && i.final)[0]?.finalState;
+  st.phase = 'results'; st.tab = 'protocol';
+  showPlate(run.groups.at(-1).n);
+  if (run.groups.length > 1) {
+    $('plate-pick').innerHTML = run.groups.map(g => `<button class="btn bg-panel/95 py-1.5 text-xs" data-plate="${g.n}">Plate ${g.n} (${g.sides.join(' ')})</button>`).join('');
+    $('plate-pick').querySelectorAll('[data-plate]').forEach(b => b.onclick = () => { showPlate(+b.dataset.plate); log('show-plate', { plate: +b.dataset.plate }); });
+    $('plate-pick').classList.replace('hidden', 'flex');
+  }
+  setLight('blue'); plateCam();
+  say('Lights off. Look at the glow.', 'Brighter wells mean more glow. The numbers are in your protocol panel.');
+  renderAll();
+  setTimeout(askAfterResults, reduceMotion ? 300 : 4000);   // time to look at the glow and the chart first
+}
+function showPlate(n) {
+  const base = run.plateStates[n] || emptyDisp();
+  disp = JSON.parse(JSON.stringify(base));
+  const g = run.groups.find(x => x.n === n);
+  showMarkers(g.sides);
+  for (const s of g.sides) for (const w of WELLS[s]) if (disp.plate[w]) {
+    const rfu = st.runs.at(-1).values[s + ':' + w];
+    glowOf.set(disp.plate[w], Math.min(1, Math.sqrt(Math.max(0, rfu - 40) / 14000)));
+  }
+  view.snap(); kick();
+}
+async function askAfterResults() {
+  const rec = st.runs.at(-1);
+  const note = 'Your chart and protocol are on the right →';
+  const which = await ask({ id: 'conclusion', kicker: `Run ${rec.n} results`, title: 'Which protein still works after heating?', place: 'lab', note,
+    options: [{ value: 'hot', label: "The hot-spring microbe's protein", dot: 'bg-hot' }, { value: 'pond', label: "The pond microbe's protein", dot: 'bg-pond' }, { value: 'cant', label: "I can't tell from this test" }] });
+  const trust = await ask({ id: 'trust', kicker: `Run ${rec.n} results`, title: 'Can you trust this comparison?', place: 'lab', note,
+    options: [{ value: 'one', label: 'Yes. Only one thing was different.' }, { value: 'many', label: 'No. More than one thing was different.' },
+              { value: 'none', label: 'No. Nothing was different.' }, { value: 'unsure', label: "I'm not sure" }] });
+  const d = rec.diffs.length, expected = d === 1 ? 'one' : d === 0 ? 'none' : 'many';
+  rec.conclusion = which.value; rec.trust = trust.value; rec.trustMatches = trust.value === expected;
+  // Derived scores (evaluation-plan.md 4c). Valid: exactly one difference and it is the starred one.
+  // Answers the question: protein is the only difference. Conclusion consistent with the evidence: for a
+  // protein-only design, the protein whose side glowed more ("can't tell" also accepted when neither side was
+  // heated); for any other design, "can't tell".
+  const proteinOnly = d === 1 && rec.diffs[0] === 'protein';
+  const brighter = rec.avg.A >= rec.avg.B ? rec.plan.A.protein : rec.plan.B.protein;
+  rec.valid = d === 1 && rec.star === rec.diffs[0];
+  rec.answersQuestion = proteinOnly;
+  rec.confounds = rec.diffs.filter(f => f !== rec.star).length;
+  rec.conclusionConsistent = proteinOnly ? which.value === brighter || (which.value === 'cant' && rec.plan.A.heat === 25) : which.value === 'cant';
+  log('results-answers', { run: rec.n, challenge: rec.challenge, conclusion: which.value, trust: trust.value, trustMatchesDesign: rec.trustMatches,
+    valid: rec.valid, answersQuestion: rec.answersQuestion, confounds: rec.confounds, conclusionConsistent: rec.conclusionConsistent });
+  renderAll();
+}
+$('pause').onclick = () => { paused = !paused; $('pause').textContent = paused ? 'Resume' : 'Pause'; log(paused ? 'pause' : 'resume'); if (!paused) kick(); };
+$('skip').onclick = () => {
+  if (!run || run.done) return;
+  if (run.probeIndex >= 0 && !run.answered) { say('The robot will check in with you first.', 'Skip works after the check-in.'); return; }
+  run.skipped = true; log('skip');
+  for (const it of run.items) if (it.final) run.plateStates[it.plate] = it.finalState;
+  queue = []; run.i = run.items.length; finishRun();
+};
+$('lab').addEventListener('pointerdown', () => { if (run && !run.done) run.autoCam = false; log('camera', { view: 'free' }); }, true);
+$('lab').addEventListener('wheel', () => { if (run && !run.done) run.autoCam = false; }, { passive: true, capture: true });
+
+/* ---------------------------------------------------------------- pop-ups */
+let modalOpen = null;
+function ask({ id, kicker, title, options, layout = 'list', light: lightBack = false, place = 'center', body = '', note = '', wide = false }) {
+  return new Promise(resolve => {
+    const shown = performance.now();
+    log('popup-shown', { id });
+    const m = $('modal');
+    // center: whole screen dimmed and blurred. lab: only the 3D view is dimmed, the card sits low in it, and the
+    // panel on the right stays sharp and scrollable so students can consult their protocol and chart.
+    m.className = place === 'lab' ? `fixed bottom-0 left-0 top-0 right-[612px] z-[20] flex items-center justify-center bg-black/35 p-6`
+      : `fixed inset-0 z-[20] flex justify-center p-6 ${lightBack ? 'items-start bg-transparent pt-24' : 'items-center bg-black/55 backdrop-blur-[2px]'}`;
+    const optHtml = options.map((o, i) => `<button class="choice ${layout === 'row' || layout === 'faces' ? 'text-center' : ''} ${o.html ? 'p-2' : ''}" data-i="${i}">
+        ${o.swatch ? `<span class="mr-2 inline-block h-4 w-4 rounded-full align-[-2px]" style="background:${o.swatch}"></span>` : ''}
+        ${o.dot ? `<span class="mr-2 inline-block h-3.5 w-3.5 rounded-full align-[-1px] ${o.dot}"></span>` : ''}
+        ${o.face ? `<span class="block text-3xl leading-none">${o.face}</span><span class="mt-1 block text-xs text-quiet">${esc(o.label)}</span>` : o.html || esc(o.label)}</button>`).join('');
+    const grid = layout === 'row' ? `grid gap-2 grid-cols-${Math.min(options.length, 3)}` : layout === 'faces' ? 'grid grid-cols-5 gap-2' : layout === 'plans' ? 'grid gap-2' : 'grid gap-2';
+    m.innerHTML = `<div class="w-full ${wide ? 'max-w-2xl' : 'max-w-xl'} animate-pop rounded-2xl border ${place === 'lab' ? 'border-mint/60' : 'border-line'} bg-panel p-6 shadow-2xl shadow-black/50">
+      <div class="flex items-start justify-between gap-3">
+        <div>${kicker ? `<div class="eyebrow">${esc(kicker)}</div>` : ''}<h2 id="modal-title" class="mt-1 text-2xl font-medium leading-snug">${esc(title)}</h2></div>
+      </div>
+      ${body}
+      ${options.length ? `<div class="mt-5 ${grid}">${optHtml}</div>` : ''}
+      ${note ? `<div class="mt-3 text-right text-sm text-quiet">${esc(note)}</div>` : ''}
+    </div>`;
+    m.classList.remove('hidden'); modalOpen = { id, options, resolve };
+    m.querySelector('.choice')?.focus();
+    m.querySelectorAll('[data-i]').forEach(b => b.onclick = () => {
+      const o = options[+b.dataset.i], ms = Math.round(performance.now() - shown);
+      log('popup-answer', { id, value: o.value, ms });
+      m.classList.add('hidden'); m.innerHTML = ''; modalOpen = null;
+      resolve({ value: o.value, ms });
+    });
+  });
+}
+/* ---------------------------------------------------------------- study measures (evaluation-plan.md, sections 3-5) */
+// Knowledge forms A (plants) and B (drying cloth): counterbalanced pre/post (?forms=AB or ?forms=BA fixes the order).
+// K1-K4 score the focal concept (RQ2, /4); K5 is the robot item (RQ4), scored separately.
+const INSTRUMENT = 'heat-test-measures-1';
+// Study mode: on unless the session manifest entry says `config: { measures: false }` (README section 4)
+// or, standalone, ?measures=0. Set at boot from the host's config.
+let MEASURES = true;
+const QS = new URLSearchParams(location.search);
+const SESSION = globalThis.crypto?.randomUUID?.() || String(Math.random()).slice(2);
+let FORM_ORDER = (() => { const q = (QS.get('forms') || '').toUpperCase(); return q === 'AB' || q === 'BA' ? q : Math.random() < 0.5 ? 'AB' : 'BA'; })();
+function seeded(key) {                           // repeatable per session, so the shown option order can be reconstructed
+  let h = 2166136261; for (const c of SESSION + key) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619) >>> 0; }
+  return () => { h = Math.imul(h ^ (h >>> 15), 2246822507) >>> 0; h = Math.imul(h ^ (h >>> 13), 3266489909) >>> 0; h ^= h >>> 16; return (h >>> 0) / 4294967296; };
+}
+function shuffled(arr, key) { const r = seeded(key), a = arr.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+const UNSURE = { value: 'unsure', label: "I'm not sure" };
+const setupTable = (cols, rows) => `<table class="mt-3 w-full text-left text-[15px]"><tr class="text-sm text-quiet"><td></td>${cols.map(c => `<td class="pb-1 pr-2">${c}</td>`).join('')}</tr>
+  ${rows.map(([who, vals]) => `<tr><td class="py-0.5 pr-3 text-quiet">${who}</td>${vals.map(v => `<td class="pr-2">${v}</td>`).join('')}</tr>`).join('')}</table>`;
+const FORMS = {
+  A: { who: ['Pot 1', 'Pot 2'],
+    k1: { title: 'Sam wants to know which plant food helps beans grow taller. Which differences make this test hard to trust? Tap all that apply.',
+          cols: ['Plant food', 'Sunlight', 'Water', 'Pot size'], rows: [['Food X', 'Sunny', 'Lots', 'Big'], ['Food Y', 'Shady', 'Lots', 'Small']], target: 'Plant food', correct: ['Sunlight', 'Pot size'] },
+    k2: { title: 'Sam wants to compare plant food X and plant food Y. Which plan is the most useful?', cols: ['Plant food', 'Sunlight', 'Water'],
+          plans: { fair: [['Food X', 'Sunny', 'Lots'], ['Food Y', 'Sunny', 'Lots']], nearMiss: [['Food X', 'Sunny', 'Lots'], ['Food Y', 'Sunny', 'A little']], wrongFactor: [['Food X', 'Sunny', 'Lots'], ['Food X', 'Shady', 'Lots']] } },
+    k3: { title: 'Why does that plan help Sam?', options: { competing: 'Then only the plant food could explain a difference in height.', equal: 'Then both plants will grow the same.', fast: 'Then the test is faster.' } },
+    k4: { title: 'Everyone thinks plant food X is better. In a test, the Food X plant also got more sun and more water, and it grew taller. Can they trust that Food X is better?',
+          options: { many: 'No. More than one thing was different.', expected: 'Yes. Food X grew taller, just like they thought.', general: 'Yes. Plants need food to grow.' } },
+    k5: { title: 'A garden robot did every step perfectly. But it gave the Food X plant more water than the Food Y plant. Is this a fair way to compare the plant foods?' } },
+  B: { who: ['Cloth 1', 'Cloth 2'],
+    k1: { title: 'Maya wants to know which cloth dries faster: cotton or linen. Which differences make this test hard to trust? Tap all that apply.',
+          cols: ['Cloth', 'Fan', 'Starting water', 'Cloth size'], rows: [['Cotton', 'Strong', '10 mL', 'Small'], ['Linen', 'Strong', '30 mL', 'Big']], target: 'Cloth', correct: ['Starting water', 'Cloth size'] },
+    k2: { title: 'Maya wants to compare cotton and linen. Which plan is the most useful?', cols: ['Cloth', 'Fan', 'Starting water'],
+          plans: { fair: [['Cotton', 'Gentle', '20 mL'], ['Linen', 'Gentle', '20 mL']], nearMiss: [['Cotton', 'Strong', '20 mL'], ['Linen', 'Gentle', '20 mL']], wrongFactor: [['Cotton', 'Gentle', '20 mL'], ['Cotton', 'Gentle', '40 mL']] } },
+    k3: { title: 'Why does that plan help Maya?', options: { competing: 'Then only the cloth could explain a difference in drying time.', equal: 'Then both cloths will dry at the same time.', fast: 'Then the test is faster.' } },
+    k4: { title: 'Everyone thinks cotton dries faster. In a test, the cotton also had a stronger fan and less water, and it dried faster. Can they trust that cotton dries faster?',
+          options: { many: 'No. More than one thing was different.', expected: 'Yes. Cotton dried faster, just like they thought.', general: 'Yes. Cotton is a thin cloth.' } },
+    k5: { title: 'A lab robot ran the drying test perfectly. But it put the cotton under a stronger fan than the linen. Is this a fair way to compare the cloths?' } },
+};
+const KEY = { k2: 'fair', k3: 'competing', k4: 'many', k5: 'no' };
+
+// Tap-to-select-several question (K1 and the design-task explanation).
+function askMulti({ id, kicker, title, body = '', options, none, wide = false }) {
+  return new Promise(resolve => {
+    const shown = performance.now(), picked = new Set(), m = $('modal');
+    log('popup-shown', { id, order: options.map(o => o.value) });
+    m.className = 'fixed inset-0 z-[20] flex items-center justify-center bg-black/55 p-6 backdrop-blur-[2px]';
+    const all = none ? [...options, none] : options;
+    m.innerHTML = `<div class="w-full ${wide ? 'max-w-2xl' : 'max-w-xl'} animate-pop rounded-2xl border border-line bg-panel p-6 shadow-2xl shadow-black/50">
+      ${kicker ? `<div class="eyebrow">${esc(kicker)}</div>` : ''}<h2 id="modal-title" class="mt-1 text-2xl font-medium leading-snug">${esc(title)}</h2>${body}
+      <div class="mt-5 grid grid-cols-2 gap-2">${all.map((o, i) => `<button class="choice text-center ${o === none ? 'col-span-2' : ''}" data-i="${i}" aria-pressed="false">${esc(o.label)}</button>`).join('')}</div>
+      <div class="mt-4 flex justify-end"><button id="multi-done" class="btn-go" disabled>Done</button></div></div>`;
+    m.classList.remove('hidden'); modalOpen = { id, options: all };
+    const paint = () => { m.querySelectorAll('[data-i]').forEach(b => { const on = picked.has(all[+b.dataset.i].value); b.setAttribute('aria-pressed', on); b.classList.toggle('!border-mint', on); b.classList.toggle('!bg-mint/15', on); });
+      $('multi-done').disabled = !picked.size; };
+    m.querySelectorAll('[data-i]').forEach(b => b.onclick = () => {
+      const v = all[+b.dataset.i].value;
+      if (none && v === none.value) { const had = picked.has(v); picked.clear(); if (!had) picked.add(v); }
+      else { picked.delete(none?.value); picked.has(v) ? picked.delete(v) : picked.add(v); }
+      paint();
+    });
+    $('multi-done').onclick = () => {
+      const values = [...picked], ms = Math.round(performance.now() - shown);
+      log('popup-answer', { id, value: values, ms });
+      m.classList.add('hidden'); m.innerHTML = ''; modalOpen = null; resolve({ value: values, ms });
+    };
+  });
+}
+
+async function knowledge(phase, form) {
+  const F = FORMS[form], out = { form }, key = `${phase}-${form}`;
+  const kick = i => `${phase === 'pre' ? 'Before we start' : 'Your turn'} · ${i} of 5`;
+  // K1: spot the problem
+  const k1opts = shuffled(F.k1.cols, key + 'k1').map(c => ({ value: c, label: c }));
+  const k1 = await askMulti({ id: `${phase}-k1`, kicker: kick(1), title: F.k1.title, body: setupTable(F.k1.cols, F.who.map((w, i) => [w, F.k1.rows[i]])), options: k1opts, none: { value: 'none', label: 'None of them' } });
+  out.k1 = { picked: k1.value, ms: k1.ms, correct: k1.value.length === F.k1.correct.length && F.k1.correct.every(c => k1.value.includes(c)), pickedTarget: k1.value.includes(F.k1.target) };
+  // K2: choose the useful plan (near miss and wrong factor as distractors)
+  const plans = shuffled(Object.keys(F.k2.plans), key + 'k2');
+  const k2 = await ask({ id: `${phase}-k2`, kicker: kick(2), title: F.k2.title, layout: 'plans', wide: true,
+    options: plans.map((p, i) => ({ value: p, html: `<div class="mb-1 font-medium">Plan ${i + 1}</div>` + setupTable(F.k2.cols, F.who.map((w, j) => [w, F.k2.plans[p][j]])).replace('mt-3 ', '') })) });
+  out.k2 = { value: k2.value, ms: k2.ms, order: plans, correct: k2.value === KEY.k2 };
+  // K3: why it helps
+  const k3o = shuffled(Object.keys(F.k3.options), key + 'k3');
+  const k3 = await ask({ id: `${phase}-k3`, kicker: kick(3), title: F.k3.title, options: [...k3o.map(v => ({ value: v, label: F.k3.options[v] })), UNSURE] });
+  out.k3 = { value: k3.value, ms: k3.ms, order: k3o, correct: k3.value === KEY.k3 };
+  // K4: hunch vs evidence
+  const k4o = shuffled(Object.keys(F.k4.options), key + 'k4');
+  const k4 = await ask({ id: `${phase}-k4`, kicker: kick(4), title: F.k4.title, options: [...k4o.map(v => ({ value: v, label: F.k4.options[v] })), UNSURE] });
+  out.k4 = { value: k4.value, ms: k4.ms, order: k4o, correct: k4.value === KEY.k4 };
+  // K5: the robot item (RQ4)
+  const k5 = await ask({ id: `${phase}-k5`, kicker: kick(5), title: F.k5.title,
+    options: [{ value: 'no', label: 'No, it is not fair.' }, { value: 'robot', label: 'Yes, because the robot made no mistakes.' }, UNSURE] });
+  out.k5 = { value: k5.value, ms: k5.ms, correct: k5.value === KEY.k5 };
+  out.scoreRQ2 = ['k1', 'k2', 'k3', 'k4'].filter(k => out[k].correct).length;
+  out.scoreRQ4 = out.k5.correct ? 1 : 0;
+  log('knowledge', { phase, form, scoreRQ2: out.scoreRQ2, scoreRQ4: out.scoreRQ4 });
+  return out;
+}
+
+// Design task (after the activity only, new context): build a two-ball plan, then explain it with chips.
+const DESIGN = { title: 'Plan a test: which ball bounces higher, rubber or foam?', target: 'ball',
+  rows: { ball: ['Ball', ['Rubber', 'Foam']], height: ['Drop height', ['Low', 'High']], floor: ['Floor', ['Wood', 'Carpet']] } };
+function designTask() {
+  return new Promise(resolve => {
+    const shown = performance.now(), plan = { 1: {}, 2: {} }, m = $('modal');
+    log('popup-shown', { id: 'design-task' });
+    m.className = 'fixed inset-0 z-[20] flex items-center justify-center bg-black/55 p-6 backdrop-blur-[2px]';
+    const cell = (side, k) => `<div class="grid grid-cols-2 gap-1">${DESIGN.rows[k][1].map(v => `<button class="opt py-1.5 text-sm" data-d="${side}|${k}|${v}" aria-pressed="false">${v}</button>`).join('')}</div>`;
+    m.innerHTML = `<div class="w-full max-w-2xl animate-pop rounded-2xl border border-line bg-panel p-6 shadow-2xl shadow-black/50">
+      <div class="eyebrow">Your turn · plan a test</div><h2 id="modal-title" class="mt-1 text-2xl font-medium leading-snug">${DESIGN.title}</h2>
+      <p class="mt-1 text-quiet">Choose everything for Ball 1 and Ball 2.</p>
+      <div class="mt-4 grid grid-cols-[110px_1fr_1fr] items-center gap-x-3 gap-y-2"><div></div><div class="font-medium">Ball 1</div><div class="font-medium">Ball 2</div>
+        ${Object.keys(DESIGN.rows).map(k => `<div class="text-quiet">${DESIGN.rows[k][0]}</div>${cell(1, k)}${cell(2, k)}`).join('')}</div>
+      <div class="mt-5 flex justify-end"><button id="design-done" class="btn-go" disabled>Done</button></div></div>`;
+    m.classList.remove('hidden'); modalOpen = { id: 'design-task' };
+    m.querySelectorAll('[data-d]').forEach(b => b.onclick = () => {
+      const [side, k, v] = b.dataset.d.split('|'); plan[side][k] = v;
+      m.querySelectorAll(`[data-d^="${side}|${k}|"]`).forEach(x => x.setAttribute('aria-pressed', x === b));
+      $('design-done').disabled = Object.keys(DESIGN.rows).some(r => !plan[1][r] || !plan[2][r]);
+    });
+    $('design-done').onclick = () => {
+      const ms = Math.round(performance.now() - shown), changed = Object.keys(DESIGN.rows).filter(r => plan[1][r] !== plan[2][r]);
+      log('popup-answer', { id: 'design-task', value: plan, ms });
+      m.classList.add('hidden'); m.innerHTML = ''; modalOpen = null;
+      resolve({ plan, changed, valid: changed.length === 1 && changed[0] === DESIGN.target, confounds: changed.filter(r => r !== DESIGN.target).length, ms });
+    };
+  });
+}
+async function designAndExplain() {
+  const d = await designTask();
+  const names = Object.fromEntries(Object.entries(DESIGN.rows).map(([k, [n]]) => [k, n.toLowerCase()]));
+  const opts = shuffled(Object.keys(DESIGN.rows), 'design-chips').map(k => ({ value: k, label: names[k] }));
+  const ch = await askMulti({ id: 'design-changed', kicker: 'Your turn · explain your plan', title: 'I changed …', options: opts, none: { value: 'nothing', label: 'nothing' } });
+  const kept = await askMulti({ id: 'design-kept', kicker: 'Your turn · explain your plan', title: 'I kept the same …', options: opts, none: { value: 'nothing', label: 'nothing' } });
+  const bo = shuffled(['competing', 'equal', 'fast'], 'design-because');
+  const BECAUSE = { competing: 'Then only the ball could explain a difference in bounce.', equal: 'Then both balls will bounce the same.', fast: 'Then the test is faster.' };
+  const because = await ask({ id: 'design-because', kicker: 'Your turn · explain your plan', title: '… because', options: [...bo.map(v => ({ value: v, label: BECAUSE[v] })), UNSURE] });
+  const same = (a, b) => a.length === b.length && a.every(x => b.includes(x));
+  const keptActual = Object.keys(DESIGN.rows).filter(r => !d.changed.includes(r));
+  const out = { ...d, explainChanged: ch.value, explainKept: kept.value, because: because.value, becauseOrder: bo,
+    changedMatches: same(ch.value.filter(v => v !== 'nothing'), d.changed), keptMatches: same(kept.value.filter(v => v !== 'nothing'), keptActual), becauseCorrect: because.value === 'competing' };
+  log('design-task', { valid: out.valid, confounds: out.confounds, changedMatches: out.changedMatches, keptMatches: out.keptMatches, becauseCorrect: out.becauseCorrect });
+  return out;
+}
+
+// Ratings: several statements on one card, word anchors (no faces: the items ask for agreement or confidence, not mood).
+// DRAFT wording: authenticity items adapted from the dimensions of Senel et al. (2026) / Finger et al. (2022);
+// interest items adapted from Linnenbrink-Garcia et al. (2010). Check against the published items before the study.
+const SURE = ['Not at all sure', 'A little sure', 'Somewhat sure', 'Quite sure', 'Very sure'];
+const AGREE = ['No', 'Not really', 'Not sure', 'Yes', 'Definitely yes'];
+const EFFICACY = [
+  { id: 'eff-change', t: 'I can choose one thing to change in a science test.' },
+  { id: 'eff-same', t: 'I can choose what to keep the same so a comparison is fair.' },
+  { id: 'eff-explain', t: 'I can explain why a comparison can answer its question.' },
+  { id: 'eff-robot', t: 'I can plan an experiment for a real lab robot.' },
+];
+const EXPERIENCE = [
+  [{ id: 'auth-materials-1', t: 'The machines in this lab work like the ones real scientists use.' },
+   { id: 'auth-materials-2', t: 'The robot files I saw are the kind real labs use.' },
+   { id: 'auth-methods-1', t: 'I planned my test the way scientists plan experiments.' },
+   { id: 'auth-methods-2', t: 'I checked my results the way scientists do.' }],
+  [{ id: 'auth-innovation-1', t: 'This lab showed me new technology that scientists use today.' },
+   { id: 'auth-innovation-2', t: 'I learned about a new way to do science.' },
+   { id: 'agency', t: 'My choices changed what the robots did.' },
+   { id: 'presence', t: 'I felt like I was working in a real lab.' }],
+];
+const INTEREST = [
+  { id: 'si-triggered', t: 'This activity grabbed my attention.' },
+  { id: 'si-feeling-1', t: 'What I did today was interesting to me.' },
+  { id: 'si-feeling-2', t: 'I liked what I did in this activity.' },
+];
+function rateCard({ id, kicker, title, items, anchors }) {
+  return new Promise(resolve => {
+    const shown = performance.now(), ans = {}, m = $('modal');
+    log('popup-shown', { id, items: items.map(q => q.id) });
+    m.className = 'fixed inset-0 z-[20] flex items-center justify-center bg-black/55 p-6 backdrop-blur-[2px]';
+    m.innerHTML = `<div class="w-full max-w-3xl animate-pop rounded-2xl border border-line bg-panel p-6 shadow-2xl shadow-black/50">
+      <div class="eyebrow">${esc(kicker)} · no right answers</div><h2 id="modal-title" class="mt-1 text-2xl font-medium leading-snug">${esc(title)}</h2>
+      ${items.map(q => `<div class="mt-4"><div class="text-[16px]">${esc(q.t)}</div>
+        <div class="mt-1.5 grid grid-cols-5 gap-1.5">${anchors.map((a, k) => `<button class="opt py-2 text-[13px]" data-r="${q.id}|${k + 1}" aria-pressed="false">${a}</button>`).join('')}</div></div>`).join('')}
+      <div class="mt-5 flex justify-end"><button id="rate-done" class="btn-go" disabled>Next</button></div></div>`;
+    m.classList.remove('hidden'); modalOpen = { id };
+    m.querySelectorAll('[data-r]').forEach(b => b.onclick = () => {
+      const [q, v] = b.dataset.r.split('|'); ans[q] = +v;
+      m.querySelectorAll(`[data-r^="${q}|"]`).forEach(x => x.setAttribute('aria-pressed', x === b));
+      $('rate-done').disabled = items.some(it => !ans[it.id]);
+    });
+    $('rate-done').onclick = () => {
+      const ms = Math.round(performance.now() - shown);
+      log('ratings', { id, ...ans, ms });
+      m.classList.add('hidden'); m.innerHTML = ''; modalOpen = null; resolve({ ...ans, ms });
+    };
+  });
+}
+const efficacy = phase => rateCard({ id: `efficacy-${phase}`, kicker: phase === 'pre' ? 'Before we start' : 'Almost done', title: 'How sure are you?', items: EFFICACY, anchors: SURE });
+const STAGE_OF = { pre: 'pre', 'challenge-1': 'challenge-1', post: 'post', reveal: 'post', 'end-ratings': 'post', 'end-choice': 'end-choice', 'challenge-2': 'challenge-2', done: 'done' };
+function phase(name) {
+  st.phases.push({ name, t: Math.round(performance.now() - t0), at: new Date().toISOString() });
+  st.stage = STAGE_OF[name] || st.stage;
+  log('phase', { name });
+}
+
+async function preMeasures() {
+  phase('pre');
+  await ask({ id: 'pre-intro', kicker: 'Before we start', title: 'First, a few quick questions. They are not a test, and there are no grades.', options: [{ value: 'go', label: 'OK' }], layout: 'row' });
+  st.measures.pre = await knowledge('pre', FORM_ORDER[0]);
+  st.measures.efficacyPre = await efficacy('pre');
+}
+
+/* ---------------------------------------------------------------- finishing challenge 1: post knowledge -> design task -> reveal -> ratings */
+async function finishLesson() {
+  if (!runsNow().length || st.phase !== 'results') return;
+  st.phase = 'done'; renderAll();
+  log('finish', { challenge: st.challenge });
+  if (st.challenge === 2) return finishChallenge2();
+  if (!MEASURES) { phase('reveal'); await openReveal(); return endChoice(); }
+  phase('post');
+  await ask({ id: 'post-intro', kicker: 'Your turn', title: 'Now some questions about other experiments. Use what you learned.', options: [{ value: 'go', label: 'OK' }], layout: 'row' });
+  st.measures.post = await knowledge('post', FORM_ORDER[1]);
+  st.measures.design = await designAndExplain();
+  phase('reveal');
+  await openReveal();
+  const map = shuffled(['heating', 'nothing', 'question', 'all'], 'mapping');
+  const MAP = { heating: 'The heating step', nothing: 'Nothing. The robot decides by itself.', question: 'The robot picks a new question.', all: 'Every line in every file' };
+  const mp = await ask({ id: 'mapping', kicker: 'The robot files', title: 'If you change the heating time to 5 minutes, what changes in the robot files?', options: [...map.map(v => ({ value: v, label: MAP[v] })), UNSURE] });
+  st.measures.mapping = { value: mp.value, order: map, correct: mp.value === 'heating', ms: mp.ms };
+  phase('end-ratings');
+  st.measures.efficacyPost = await efficacy('post');
+  st.measures.experience = {};
+  for (const [i, items] of EXPERIENCE.entries()) {
+    const { ms, ...r } = await rateCard({ id: `experience-${i + 1}`, kicker: `About this lab · ${i + 1} of 2`, title: 'Do you agree?', items, anchors: AGREE });
+    Object.assign(st.measures.experience, r, { [`ms${i + 1}`]: ms });
+  }
+  st.measures.interest = await rateCard({ id: 'interest', kicker: 'Last one', title: 'Do you agree?', items: INTEREST, anchors: AGREE });
+  return endChoice();
+}
+async function endChoice() {
+  phase('end-choice');
+  const next = await ask({ id: 'end', kicker: 'All done', title: 'Thanks, engineer! Your work is saved.', layout: 'row',
+    options: [{ value: 'finish', label: 'Finish' }, { value: 'next', label: 'Next challenge →' }] });
+  st.measures.nextChallenge = next.value === 'next';
+  log('end-choice', { choice: next.value, sessionMs: Math.round(performance.now() - t0) });
+  downloadRecord('phase1');
+  if (next.value === 'next') { phase('challenge-2'); startChallenge2(); } else theEnd();
+}
+function theEnd() {
+  phase('done'); log('session-end');
+  ask({ id: 'the-end', kicker: 'All done', options: [],
+    title: EMBEDDED ? 'Thanks, engineer! To keep your work, press "Get a Take Home Link" at the top.' : "Thanks, engineer! You're all done. Tell your teacher you finished." });
+  saveLocal();
+}
+
+/* ---------------------------------------------------------------- challenge 2: fix the lab partners' test */
+async function startChallenge2() {
+  const values = {};
+  for (const s of SIDES) for (const w of WELLS[s]) values[s + ':' + w] = glowFor(PARTNERS[s], 'partners', w);
+  const avg = s => WELLS[s].reduce((a, w) => a + values[s + ':' + w], 0) / 3;
+  st.partners = { plan: clone(PARTNERS), values, avg: { A: avg('A'), B: avg('B') } };
+  Object.assign(st, { challenge: 2, plan: clone(PARTNERS), labels: {}, wrong: {}, star: null, showCode: false, phase: 'design', tab: 'protocol', expanded: {} });
+  run = null;
+  $('kicker').textContent = 'Challenge 2'; $('title').textContent = "Fix the lab partners' test";
+  $('plate-pick').classList.replace('flex', 'hidden');
+  setLight('room'); disp = emptyDisp(); view?.snap(); showMarkers(SIDES); labCam();
+  log('challenge-start', { challenge: 2, partners: st.partners });
+  say('Challenge 2: the lab partners need your help.', 'Read their story first.');
+  renderAll();
+  await ask({ id: 'c2-story', kicker: 'Challenge 2', title: 'Can you trust this test?', wide: true, layout: 'row',
+    body: `<p class="mt-3 text-[15px]">Two lab partners each set up one side of a test. Their result says the <b>pond</b> microbe's protein works better after heating.</p>
+      <p class="mt-2 text-[15px]">That's strange! Can we trust it?</p><div class="mt-4">${partnersChart(true)}</div>`,
+    options: [{ value: 'go', label: 'Look at their protocol' }] });
+  st.locked = true; renderAll();
+  const diag = await ask({ id: 'c2-diagnose', kicker: 'Challenge 2', title: "What is wrong with the lab partners' test?", place: 'lab', note: 'Their protocol is on the right →',
+    options: [{ value: 'many', label: 'More than one thing is different between A and B.' }, { value: 'proteins', label: 'They used the wrong proteins.' },
+              { value: 'nothing', label: 'Nothing. The pond protein really is better.' }, { value: 'unsure', label: "I'm not sure" }] });
+  st.c2.diagnose = diag.value; st.locked = false; renderAll();
+  log('c2-diagnose', { answer: diag.value, correct: diag.value === 'many' });
+  say("Fix the lab partners' test so it is fair.", 'Change any card. Then mark Same or Different on every row.');
+}
+async function finishChallenge2() {
+  const last = runsNow().at(-1);
+  const why = await ask({ id: 'c2-why', kicker: 'Challenge 2', title: "Why is your test better than the lab partners' test?", place: 'lab', note: 'Both tests are in your Notebook →',
+    options: [{ value: 'one', label: 'Now only the protein is different.' }, { value: 'brighter', label: 'Now both sides glow more.' },
+              { value: 'hot', label: 'Now the hot-spring protein wins.' }, { value: 'unsure', label: "I'm not sure" }] });
+  st.c2.why = why.value;
+  st.c2.changed = FACTORS.flatMap(f => SIDES.filter(s => last.plan[s][f] !== PARTNERS[s][f]).map(s => `${s}.${f}`));
+  log('c2-why', { answer: why.value, lastDiffs: last.diffs, changedFromPartners: st.c2.changed });
+  await ask({ id: 'c2-end', kicker: 'Challenge 2 done', title: 'Great fixing, engineer! Your work is saved.', layout: 'row', options: [{ value: 'finish', label: 'Finish' }] });
+  downloadRecord('phase2');
+  theEnd();
+}
+
+/* ---------------------------------------------------------------- the reveal */
+async function openReveal() {
+  const rec = st.runs.at(-1), built = X.build(rec.plan), row = window.PRISM_COUNTS?.[built.key];
+  const verified = !!row && row[0] === built.signature;
+  const total = verified ? row[1] + row[2] : null;
+  log('reveal-open', { key: built.key, verified, total, files: built.files.length });
+  const rv = $('reveal');
+  let file = 0, mark = null;
+  const lineHtml = (f, hl) => f.text.replace(/\n$/, '').split('\n').map((t, i) => {
+    const on = hl?.has(i + 1);
+    return `<div class="flex ${on ? 'bg-[var(--hl)]' : ''}" data-line="${i + 1}"><span class="w-10 shrink-0 select-none pr-3 text-right text-quiet/40">${i + 1}</span><span class="whitespace-pre ${t.trim().startsWith('#') ? 'text-quiet' : ''}">${esc(t)}</span></div>`;
+  }).join('');
+  const planCard = s => `<div class="rounded-xl border border-line bg-raised/60 p-3">
+      <div class="mb-2 flex items-center gap-2 font-medium"><span class="h-3 w-3 rounded-full" style="background:${SIDE_HEX[s]}"></span>Protocol ${s}</div>
+      ${FACTORS.map(f => `<button class="mb-1 flex w-full items-center justify-between rounded-md border border-transparent px-2 py-1.5 text-left text-[13px] hover:border-line" data-mark="${s}.${f}">
+        <span class="text-quiet">${FACTOR[f].name}</span><span class="font-medium">${esc(valueLabel(f, rec.plan[s][f]))}</span></button>`).join('')}
+    </div>`;
+  rv.innerHTML = `<div class="flex h-full flex-col">
+    <div class="border-b border-line px-8 py-5">
+      <div class="eyebrow">Behind the scenes</div>
+      <div class="mt-1 text-3xl font-medium tracking-tight">${verified ? `Your design became <span id="count" class="tabular-nums text-mint">0</span> robot instructions.` : 'Your design became robot files.'}</div>
+      <div class="mt-1 text-base text-quiet">They are in the same file format the foundry's robots use. Here are the files.</div>
+    </div>
+    <div class="flex min-h-0 flex-1 gap-5 px-8 py-5">
+      <div class="flex w-72 shrink-0 flex-col gap-3 overflow-y-auto">
+        <div class="text-xs text-quiet">Tap one of your choices to find it in the files.</div>
+        ${planCard('A')}${planCard('B')}
+        ${built.plates.length > 1 ? `<div class="rounded-lg border border-line p-3 text-[13px] text-quiet">A and B need different heat, so the robots run two plates.</div>` : ''}
+      </div>
+      <div class="flex min-w-0 flex-1 flex-col rounded-xl border border-line bg-[#0b161b]">
+        <div id="ftabs" class="flex flex-wrap gap-1 border-b border-line p-2"></div>
+        <div id="fbody" class="min-h-0 flex-1 overflow-auto py-2 font-mono text-[12.5px] leading-[1.55] [scrollbar-width:thin]"></div>
+      </div>
+    </div>
+    <div class="flex items-center justify-between gap-4 border-t border-line px-8 py-4">
+      <div class="text-xs text-quiet">Checked with the Opentrons simulator and the MADSci workflow format. These files have not been run on the real robots.</div>
+      <div class="flex gap-2"><button id="dl" class="btn">Download the files</button><button id="rv-done" class="btn-go">Continue</button></div>
+    </div></div>`;
+  const tabs = () => {
+    $('ftabs').innerHTML = built.files.map((f, i) => `<button class="opt py-1 font-mono text-xs" aria-pressed="${i === file}" data-f="${i}">${esc(f.name)}</button>`).join('');
+    $('ftabs').querySelectorAll('[data-f]').forEach(b => b.onclick = () => { file = +b.dataset.f; log('reveal-file', { file: built.files[file].name }); paint(); });
+  };
+  const paint = (scroll) => {
+    tabs();
+    const hits = mark ? new Set((built.marks[mark] || []).filter(x => x.file === file).map(x => x.line)) : null;
+    $('fbody').style.setProperty('--hl', mark ? SIDE_HEX[mark[0]] + '33' : 'transparent');
+    $('fbody').innerHTML = lineHtml(built.files[file], hits);
+    rv.querySelectorAll('[data-mark]').forEach(b => b.classList.toggle('!border-mint', b.dataset.mark === mark));
+    if (scroll && hits?.size) $('fbody').querySelector(`[data-line="${Math.min(...hits)}"]`)?.scrollIntoView({ block: 'center' });
+  };
+  rv.querySelectorAll('[data-mark]').forEach(b => b.onclick = () => {
+    mark = mark === b.dataset.mark ? null : b.dataset.mark;
+    const where = (built.marks[mark] || [])[0];
+    if (where) file = where.file;
+    log('reveal-mark', { mark }); paint(true);
+  });
+  $('dl').onclick = () => {
+    for (const f of built.files) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([f.text], { type: 'text/plain' })); a.download = f.name; a.click(); }
+    log('reveal-download');
+  };
+  rv.classList.remove('hidden');
+  paint();
+  if (verified) {                               // count up to the measured number
+    const start = performance.now(), dur = reduceMotion ? 1 : 2200;
+    const tick = now => { const k = Math.min(1, (now - start) / dur); $('count').textContent = num(total * (1 - Math.pow(1 - k, 3))); if (k < 1) requestAnimationFrame(tick); };
+    requestAnimationFrame(tick);
+    const body = $('fbody'), lines = [...body.children];             // stream the first file in
+    if (!reduceMotion) { lines.forEach(l => l.style.opacity = 0); lines.forEach((l, i) => setTimeout(() => { l.style.opacity = 1; }, Math.min(2200, i * 12))); }
+  }
+  await new Promise(r => { $('rv-done').onclick = r; });
+  log('reveal-close');
+  rv.classList.add('hidden');
+}
+
+/* ---------------------------------------------------------------- panel */
+function say(s, d) { $('status').textContent = s; $('status-detail').textContent = d ?? ''; }
+function renderPlates() { $('plates').innerHTML = Array.from({ length: PLATES[st.challenge] }, (_, i) => `<span class="h-2.5 w-2.5 rounded-full ${i < platesLeft() ? 'bg-mint' : 'border border-line'}"></span>`).join(''); }
+
+const COLS = 'grid-cols-[minmax(0,1fr)_88px_minmax(0,1fr)]';
+function guideLine() {
+  const marked = FACTORS.filter(f => st.labels[f]).length;
+  const text = st.locked ? 'Answer the question on the left first.'
+    : !designReady() ? (st.challenge === 2 ? 'Change what you want. Then tap Same or Different on every row.' : 'For each step: pick A, pick B, then tap Same or Different.')
+    : diffs(st.plan).length ? 'All marked. Press Run to send it to the robot.' : 'A and B are exactly the same. You can still run it.';
+  return `<div class="mb-3 flex items-center justify-between gap-3"><p class="text-[15px]">${text}</p>
+    <span class="shrink-0 rounded-full border border-line px-2.5 py-0.5 text-xs text-quiet">${marked} of ${FACTORS.length} marked</span></div>`;
+}
+// Middle column. Design: two explicit buttons, live once both sides of the row are picked.
+// Running / results: the (correct) mark as a symbol, and the star on the row the student said they are testing.
+function marks(f, mode) {
+  if (mode !== 'design' || st.locked) {
+    const lab = mode === 'design' ? st.labels[f] : run?.labels?.[f], starred = (mode === 'design' ? st.star : run?.star) === f;
+    return `<div class="text-center"><div class="mx-auto grid h-9 w-9 place-items-center rounded-full border-2 ${lab ? 'border-quiet text-ink' : 'border-dashed border-line text-quiet/50'} text-lg font-semibold">${lab === 'same' ? '=' : lab === 'diff' ? '≠' : ''}</div>
+      ${starred ? '<div class="mt-0.5 text-[11px] font-medium text-mint">★ testing</div>' : ''}</div>`;
+  }
+  const live = rowChosen(f), waiting = live && !st.labels[f] && !st.wrong[f];
+  const btn = (kind, sym, word) => `<button class="opt w-full py-1 text-[12px] ${waiting ? '!border-mint/70' : ''}" data-mark="${f}|${kind}" aria-pressed="${st.labels[f] === kind}" ${live ? '' : 'disabled'}
+      aria-label="${FACTOR[f].name}: ${word}"><span class="text-[15px] leading-none">${sym}</span>${word}</button>`;
+  return `<div data-marks="${f}" class="flex flex-col gap-1 ${live ? '' : 'opacity-40'}">${btn('same', '=', 'Same')}${btn('diff', '≠', 'Different')}</div>`;
+}
+// "Look again" note: neutral colours and an eye icon, never = / ≠, so it cannot be mistaken for a mark.
+function lookAgain(f) {
+  return `<div class="mx-auto -mt-0.5 mb-1.5 flex w-fit items-center gap-2 rounded-full border border-dashed border-quiet/70 bg-[#0f1c22] px-3 py-1 text-[13px] text-ink" role="status">
+    <span aria-hidden="true">👀</span>${esc(st.wrong[f])}</div>`;
+}
+function card(side, f, n, mode, active) {
+  const plan = mode === 'design' ? st.plan : run.plan, v = plan[side][f];
+  const dis = mode !== 'design' || st.locked, F = FACTOR[f];
+  return `<div class="rounded-lg border ${active ? 'border-mint bg-mint/10' : 'border-line bg-raised'} px-2 py-1.5">
+    <div class="flex items-baseline gap-2 font-mono text-[12px] leading-5"><span class="ln">${n}</span><span>${F.template}</span></div>
+    <div class="mt-1 grid ${F.stack ? 'grid-cols-1' : 'grid-cols-2'} gap-1">${F.opts.map(([val, label, sub]) => `<button class="opt ${sub ? 'flex-col !gap-0 leading-tight' : ''} ${dis && v !== val ? 'opacity-30' : ''}" ${dis ? 'disabled' : ''}
+        data-choose="${side}|${f}|${val}" aria-pressed="${v === val}">${F.dot ? `<span class="h-2.5 w-2.5 rounded-full ${F.dot[val]}"></span>` : ''}${label}${sub ? `<span class="text-[10.5px] font-normal opacity-75">${sub}</span>` : ''}</button>`).join('')}</div>
+  </div>`;
+}
+function lockedLine(side, n, activeSide, activeKid) {
+  const l = kidCode(side).find(x => x.n === n);
+  const on = activeKid === n && (!activeSide || activeSide === side);
+  return `<div class="flex gap-2 rounded px-1 font-mono text-[11.5px] leading-[22px] ${on ? 'bg-mint/15 text-ink' : 'text-quiet'}"><span class="ln">${n}</span><span class="min-w-0 truncate" title="${esc(l.t)}">${esc(l.t)}</span></div>`;
+}
+function codeGrid(mode) {
+  const cur = mode === 'running' ? run?.cur : null;
+  let activeKid = null, activeSide = null;
+  if (cur?.type === 'event') { activeKid = cur.m.kid; activeSide = cur.m.side || null;
+    if (cur.m.what === 'buffer' && cur.ev.action === 'dispense') activeKid = 5 + WELLS[cur.m.side].indexOf(cur.ev.where); }
+  if (cur?.type === 'wait') activeKid = 19;
+  const head = `<div class="mb-1 grid ${COLS} items-end gap-2 px-0.5">
+      ${SIDES.map((s, i) => `${i ? '<div class="text-center text-[11px] leading-tight text-quiet">Same or different?</div>' : ''}<div class="flex items-center gap-2"><span class="h-3 w-3 rounded-full" style="background:${SIDE_HEX[s]}"></span><span class="font-medium">Protocol ${s}</span><span class="font-mono text-[11px] text-quiet">${WELLS[s].join(' ')}</span></div>`).join('')}
+    </div>`;
+  const rows = BLOCKS.map((b, bi) => {
+    if (b.card) {
+      const on = s => activeKid === b.n && (!activeSide || activeSide === s);
+      return `<div class="grid ${COLS} items-center gap-2 py-1">${card('A', b.card, b.n, mode, on('A'))}${marks(b.card, mode)}${card('B', b.card, b.n, mode, on('B'))}</div>
+        ${mode === 'design' && st.wrong[b.card] ? lookAgain(b.card) : ''}`;
+    }
+    const ns = b.locked, long = ns.length > 5, open = st.expanded[bi] || (activeKid && ns.includes(activeKid));
+    const show = !long || open ? ns : [...ns.slice(0, 2), null, ...ns.slice(-2)];
+    return `<div class="grid ${COLS} gap-2 py-0.5">${SIDES.map((s, i) => `${i ? '<div></div>' : ''}<div>${show.map(n => n === null
+        ? `<button class="w-full rounded px-1 text-left font-mono text-[12px] leading-[22px] text-quiet/70 hover:text-ink" data-expand="${bi}"><span class="inline-block w-5"></span>  ⋯ ${ns.length - 4} more lines ▸</button>`
+        : lockedLine(s, n, activeSide, activeKid)).join('')}${long && open && !(activeKid && ns.includes(activeKid)) ? `<button class="px-1 text-[11px] text-quiet/70 hover:text-ink" data-expand="${bi}">▴ hide lines</button>` : ''}</div>`).join('')}</div>`;
+  }).join('');
+  return head + rows;
+}
+// Results chart: one bar per side in the side's own colour (matches the plate markers), value labelled on top,
+// the three wells as dots. Values and labels use text colours; the bar colour only carries identity.
+function resultsChart(rec, { title, compact } = {}) {
+  const all = SIDES.flatMap(s => WELLS[s].map(w => rec.values[s + ':' + w])), top = Math.max(...all, 1) * 1.22;
+  const pct = v => (v / top * 100).toFixed(1);
+  const col = s => `<div class="relative h-full">
+      <div class="absolute bottom-0 left-1/2 w-24 -translate-x-1/2 rounded-t-[4px]" style="height:${pct(rec.avg[s])}%;background:${SIDE_HEX[s]}" title="${s} average: ${num(rec.avg[s])}"></div>
+      <div class="absolute left-1/2 -translate-x-1/2 text-xl font-semibold tabular-nums text-ink" style="bottom:calc(${pct(Math.max(rec.avg[s], ...WELLS[s].map(w => rec.values[s + ':' + w])))}% + 12px)">${num(rec.avg[s])}</div>
+      ${WELLS[s].map((w, i) => `<span class="absolute h-3 w-3 -translate-x-1/2 translate-y-1/2 rounded-full bg-[#12222b] ring-2 ring-ink/80" title="${w}: ${num(rec.values[s + ':' + w])}"
+          style="left:calc(50% + ${(i - 1) * 26}px);bottom:${pct(rec.values[s + ':' + w])}%"></span>`).join('')}
+    </div>`;
+  const label = s => `<div class="text-center"><div class="flex items-center justify-center gap-1.5 text-base font-semibold"><span class="h-3 w-3 rounded-full" style="background:${SIDE_HEX[s]}"></span>${s}</div>
+      <div class="text-xs text-quiet">protein from the ${esc(valueLabel('protein', rec.plan[s].protein).toLowerCase())}</div></div>`;
+  return `<div class="mb-3 rounded-xl border border-line bg-[#1c303a] p-4">
+      <div class="flex items-baseline justify-between"><div class="${compact ? 'text-base' : 'text-lg'} font-medium">${esc(title || `Run ${rec.n}: how much glow?`)}</div>
+        <div class="flex items-center gap-3 text-xs text-quiet"><span class="flex items-center gap-1"><span class="inline-block h-3 w-2 rounded-sm bg-quiet"></span>average</span><span class="flex items-center gap-1"><span class="inline-block h-2.5 w-2.5 rounded-full bg-[#12222b] ring-2 ring-ink/80"></span>each well</span></div></div>
+      <div class="mt-3 grid ${compact ? 'h-32' : 'h-52'} grid-cols-2 gap-4 border-b border-line">${col('A')}${col('B')}</div>
+      <div class="mt-2 grid grid-cols-2 gap-4">${label('A')}${label('B')}</div>
+    </div>`;
+}
+// Results view: the protocol shrinks to a locked summary; the full code is one tap away.
+function protocolSummary(rec) {
+  return `<div class="rounded-xl border border-line p-3">
+      <div class="mb-1.5 flex items-center justify-between text-xs text-quiet"><span>🔒 Your protocol for run ${rec.n}</span>
+        <button class="underline hover:text-ink" data-showcode>${st.showCode ? 'Hide full protocol ▴' : 'Show full protocol ▸'}</button></div>
+      <table class="w-full text-[14px]"><tr class="text-xs text-quiet"><td></td><td class="pb-1">A</td><td></td><td class="pb-1">B</td></tr>
+      ${FACTORS.map(f => `<tr class="${rec.star === f ? 'text-ink' : 'text-ink/80'}"><td class="py-0.5 pr-2 text-quiet">${FACTOR[f].name}</td><td>${esc(valueLabel(f, rec.plan.A[f]))}</td>
+        <td class="w-24 text-center"><span class="text-base">${rec.plan.A[f] === rec.plan.B[f] ? '=' : '≠'}</span>${rec.star === f ? ' <span class="text-xs text-mint">★ testing</span>' : ''}</td><td>${esc(valueLabel(f, rec.plan.B[f]))}</td></tr>`).join('')}</table>
+      ${st.showCode ? `<div class="mt-3 opacity-70">${codeGrid('results')}</div>` : ''}
+    </div>`;
+}
+const partnersChart = compact => resultsChart(st.partners, { title: "Lab partners' result", compact });
+function protocolTab() {
+  if (st.phase === 'design') return (st.challenge === 2 ? partnersChart(true) : '') + guideLine() + codeGrid('design');
+  if (st.phase === 'running') return `<div class="mb-3 text-[15px]">The robot is running your protocol. Watch the lit-up line.</div>` + codeGrid('running');
+  const rec = st.runs.at(-1);
+  return resultsChart(rec) + protocolSummary(rec);
+}
+function notebookTab() {
+  if (!st.runs.length) return '<p class="text-quiet">Your runs will appear here by themselves.</p>';
+  const card = (r, title) => `<div class="mb-3 rounded-xl border ${title ? 'border-dashed' : ''} border-line p-3">
+      <div class="mb-2 flex items-baseline justify-between"><div class="font-medium">${title || `Run ${r.n}`}</div>${r.plates ? `<div class="text-xs text-quiet">${r.plates} plate${r.plates > 1 ? 's' : ''}</div>` : ''}</div>
+      <table class="w-full text-[13px]"><tr class="text-quiet"><td></td><td>A</td><td></td><td>B</td></tr>
+      ${FACTORS.map(f => `<tr><td class="py-0.5 text-quiet">${FACTOR[f].name}</td><td>${valueLabel(f, r.plan.A[f])}</td>
+        <td class="w-14 text-center">${r.plan.A[f] === r.plan.B[f] ? '=' : '≠'}${r.star === f ? ' ★' : ''}</td><td>${valueLabel(f, r.plan.B[f])}</td></tr>`).join('')}
+      <tr><td class="pt-1.5 text-quiet">glow</td><td class="pt-1.5 tabular-nums">${num(r.avg.A)}</td><td></td><td class="pt-1.5 tabular-nums">${num(r.avg.B)}</td></tr></table>
+      ${r.prediction ? `<div class="mt-2 text-xs text-quiet">Guess: ${r.prediction === 'same' ? 'about the same' : r.prediction + ' glows more'}${r.conclusion ? ` · Answer: ${{ hot: 'hot-spring microbe', pond: 'pond microbe', cant: "can't tell" }[r.conclusion]}` : ''}</div>` : ''}
+    </div>`;
+  const runs = ch => st.runs.filter(r => r.challenge === ch).reverse().map(r => card(r)).join('');
+  if (st.challenge === 1) return runs(1);
+  return `<div class="eyebrow mb-2">Challenge 2: fix the lab partners' test</div>${runs(2)}${card(st.partners, "Lab partners' test")}
+    <div class="eyebrow mb-2 mt-5">Challenge 1: your own test</div>${runs(1)}`;
+}
+function footer() {
+  if (st.phase === 'design') {
+    const ok = designReady() && !st.locked, left = platesLeft();
+    return `<div class="flex items-center justify-between gap-3"><span class="text-xs text-quiet">${left} plate${left === 1 ? '' : 's'} left${runsNow().length ? ` · <button id="to-finish" class="underline">I'm finished</button>` : ''}</span>
+      <button id="run" class="btn-go" ${ok && left > 0 ? '' : 'disabled'}>Run ▶</button></div>`;
+  }
+  if (st.phase === 'running') return `<div class="text-center text-xs text-quiet">The robot is working.</div>`;
+  if (st.phase === 'results') {
+    const answered = st.runs.at(-1).trust != null, left = platesLeft();
+    return `<div class="flex items-center justify-between gap-2">
+      <button id="again" class="btn" ${answered && left > 0 ? '' : 'disabled'}>Change and run again</button>
+      <button id="finish" class="btn-go" ${answered ? '' : 'disabled'}>I'm finished →</button></div>`;
+  }
+  return `<div class="text-center text-xs text-quiet">Nice work.</div>`;
+}
+function renderPanel() {
+  $('tab-protocol').setAttribute('aria-pressed', st.tab === 'protocol');
+  $('tab-notebook').setAttribute('aria-pressed', st.tab === 'notebook');
+  $('panel-body').innerHTML = st.tab === 'protocol' ? protocolTab() : notebookTab();
+  $('panel-foot').innerHTML = footer();
+  bindPanel();
+}
+function renderRunPanel() { if (st.tab === 'protocol' && st.phase === 'running') { $('panel-body').innerHTML = protocolTab(); bindPanel();
+  $('panel-body').querySelector('.bg-mint\\/15, .bg-mint\\/10')?.scrollIntoView({ block: 'nearest' }); } }
+function bindPanel() {
+  const P = $('panel');
+  P.querySelectorAll('[data-choose]').forEach(b => b.onclick = () => { const [s, f, v] = b.dataset.choose.split('|'); choose(s, f, f === 'protein' ? v : Number(v)); });
+  P.querySelectorAll('[data-mark]').forEach(b => b.onclick = () => { const [f, kind] = b.dataset.mark.split('|'); mark(f, kind); });
+  P.querySelectorAll('[data-showcode]').forEach(b => b.onclick = () => { st.showCode = !st.showCode; log('show-code', { open: st.showCode }); renderPanel(); });
+  P.querySelectorAll('[data-expand]').forEach(b => b.onclick = () => { const i = +b.dataset.expand; st.expanded[i] = !st.expanded[i]; log('expand-code', { block: i, open: st.expanded[i] }); renderPanel(); });
+  $('run') && ($('run').onclick = startRun);
+  $('again') && ($('again').onclick = () => {
+    st.phase = 'design'; st.labels = {}; st.wrong = {}; st.star = null; st.showCode = false; run = null;
+    $('plate-pick').classList.replace('flex', 'hidden');
+    setLight('room'); disp = emptyDisp(); view?.snap(); showMarkers(SIDES); labCam();
+    say('Change what you want, then mark Same or Different again.', 'Your earlier runs are in the Notebook.');
+    log('revise'); renderAll();
+  });
+  $('finish') && ($('finish').onclick = finishLesson);
+  $('to-finish') && ($('to-finish').onclick = () => { st.phase = 'results'; finishLesson(); });
+}
+function renderAll() { renderPlates(); renderPanel(); }
+$('tab-protocol').onclick = () => { st.tab = 'protocol'; log('tab', { tab: 'protocol' }); renderPanel(); };
+$('tab-notebook').onclick = () => { st.tab = 'notebook'; log('tab', { tab: 'notebook' }); renderPanel(); };
+$('cam-plate').onclick = () => { if (run && !run.done) run.autoCam = false; plateCam(); };
+$('cam-cell').onclick = () => { if (run && !run.done) run.autoCam = false; labCam(); };
+
+/* ---------------------------------------------------------------- boot */
+const LIQUID = { red: [216, 49, 43], blue: [33, 83, 207], fluorescein: [211, 229, 54], water: [214, 232, 246] };
+if (RECOVER) showRecover();
+else try {
+  if (!S || !T || !T.GLTFLoader || !T.OrbitControls || !window.Bench3D || !X) throw new Error('The simulator or the pinned 3D libraries did not load. The Three.js libraries need internet access.');
+  view = window.Bench3D.create($('lab'), {
+    S, tw, getDisp: () => disp, getLight: () => light,
+    liquidRGB: l => { const t = S.total(l); if (!t) return null; return [0, 1, 2].map(i => Math.round(Object.entries(l).reduce((v, [k, n]) => v + (LIQUID[k] || [220, 220, 220])[i] * n / t, 0))); },
+    glowLevel: l => glowOf.get(l) ?? 0,
+    css: name => ({ '--stage': '#12222b' })[name] || '',
+    onPick: key => {
+      const info = { lh: "OT-2 liquid handler. Red trough: the hot-spring microbe's protein. Blue trough: the pond microbe's protein. Yellow-green: glow reagent.",
+        arm: 'PF400 robot arm: carries plates between machines.', reader: 'Hidex plate reader: shines blue light and measures the glow.',
+        thermo: 'Thermocycler: heats a whole plate to one temperature.', sealer: 'Sealer: puts a film on the plate so nothing dries out.', peeler: 'Peeler: takes the film off.' };
+      say(info[key] || 'Part of the biofoundry.'); log('inspect', { device: key });
+    },
+  });
+  view.ready.then(async () => {
+    $('load').classList.add('hidden');
+    view.resize(); frameViewport(); view.snap(); addTags(); labCam(); addPlateMarkers();
+    say('Welcome to the biofoundry.', 'Drag to look around. Scroll to zoom. Tap a machine to learn what it does.');
+    log('ready'); renderAll();
+    const got = await hostRestore();
+    MEASURES = got.config?.measures !== false && QS.get('measures') !== '0';
+    log('page-load', { session: SESSION, at: new Date().toISOString(), embedded: EMBEDDED, hostTimedOut: !!got.timedOut, config: got.config ?? {},
+      instrument: INSTRUMENT, userAgent: navigator.userAgent, screen: [innerWidth, innerHeight] });
+    host.started = true;
+    if (got.state?.schema === STATE_SCHEMA) await resume(got.state); else await startFresh();
+  }).catch(fail);
+  new ResizeObserver(() => { view.resize(); frameViewport(); }).observe($('lab'));
+} catch (e) { fail(e); }
+function fail(e) { $('load').textContent = '3D workcell unavailable: ' + e.message; say('The 3D workcell could not load.'); renderAll(); log('scene-failed', { error: String(e?.message || e) }); }
+
+/* ---------------------------------------------------------------- start, resume (README section 4) */
+async function startFresh() {
+  log('session', { session: SESSION, instrument: INSTRUMENT, formOrder: FORM_ORDER, measuresOn: MEASURES });
+  if (MEASURES) await preMeasures();
+  phase('challenge-1');
+  postState();
+  await ask({ id: 'welcome', kicker: 'Your job today', title: 'Which protein still works after heating?', body: WELCOME, wide: true,
+    options: [{ value: 'go', label: "Let's find out" }], layout: 'row' });
+  say('Write the robot protocol on the right.', 'A and B are marked on the plate.');
+}
+function enterDesign(plan) {
+  Object.assign(st, { plan: plan ? clone(plan) : emptyPlan(), labels: {}, wrong: {}, star: null, showCode: false, phase: 'design', tab: 'protocol', expanded: {} });
+  run = null;
+  setLight('room'); disp = emptyDisp(); view?.snap(); showMarkers(SIDES); labCam();
+  renderAll();
+}
+async function resume(saved) {
+  // Restored log entries keep their own times; each page load is marked by a `page-load` entry.
+  const fresh = LOG.splice(0);
+  LOG.push(...(saved.log || []), ...fresh);
+  logTruncated = !!saved.logTruncated;
+  if (saved.formOrder === 'AB' || saved.formOrder === 'BA') FORM_ORDER = saved.formOrder;
+  Object.assign(attn, saved.pointerDwellMs || {});
+  Object.assign(st, { runs: saved.runs || [], measures: saved.measures || {}, phases: saved.phases || [], partners: saved.partners || null,
+    c2: saved.c2 || {}, challenge: saved.challenge || 1, stage: saved.stage || 'pre' });
+  log('restore', { stage: st.stage, fromSession: saved.session, runs: st.runs.length });
+  if (st.challenge === 2) { $('kicker').textContent = 'Challenge 2'; $('title').textContent = "Fix the lab partners' test"; }
+  switch (st.stage) {
+    case 'pre': return startFresh();                          // pre answers restart from the first question
+    case 'challenge-1':
+      enterDesign(saved.plan);
+      say('Welcome back. Your earlier runs are in the Notebook.', runsNow().length ? 'Change your protocol and run again, or press "I\'m finished".' : 'Write the robot protocol on the right.');
+      return;
+    case 'post': st.phase = 'results'; return finishLesson();  // the post block restarts from its first question
+    case 'end-choice': return endChoice();
+    case 'challenge-2':
+      if (!st.partners || !st.c2.diagnose) return startChallenge2();
+      enterDesign(saved.plan);
+      say("Welcome back. Fix the lab partners' test so it is fair.", 'Their test and your runs are in the Notebook.');
+      return;
+    default: return theEnd();
+  }
+}
+
+/* ---------------------------------------------------------------- take-home keepsake (boop:artifact) */
+// A picture of the student's own design and result, drawn on a 2D canvas: what the family sees on the
+// take-home page. Uses the last run of challenge 1 (their own test), or the last run of all if needed.
+function reportCard() {
+  const rec = st.runs.filter(r => r.challenge === 1).at(-1) || st.runs.at(-1);
+  if (!rec) return null;
+  const W = 900, H = 600, c = document.createElement('canvas'); c.width = W; c.height = H;
+  const g = c.getContext('2d'), F = 'system-ui, -apple-system, Segoe UI, sans-serif';
+  g.fillStyle = '#ffffff'; g.fillRect(0, 0, W, H);
+  g.fillStyle = '#6c757d'; g.font = `600 15px ${F}`; g.fillText('MY HEAT TEST · IEDUBIOFOUNDRY', 40, 48);
+  g.fillStyle = '#23232e'; g.font = `600 30px ${F}`; g.fillText('Which protein still works after heating?', 40, 88);
+  // design table
+  const rows = FACTORS.map(f => [FACTOR[f].name, valueLabel(f, rec.plan.A[f]), rec.plan.A[f] === rec.plan.B[f] ? '=' : '≠', valueLabel(f, rec.plan.B[f]), rec.star === f]);
+  // columns: setting 40 · A 175 · =/≠ 345 · B 380 (values are at most "Hot-spring microbe", ~150 px at 16 px)
+  g.font = `600 15px ${F}`; g.fillStyle = '#6c757d'; g.fillText('A', 175, 136); g.fillText('B', 380, 136);
+  rows.forEach(([name, a, rel, b, starred], i) => {
+    const y = 170 + i * 38;
+    g.fillStyle = starred ? '#2f855a' : '#6c757d'; g.font = `${starred ? 600 : 400} 15px ${F}`; g.fillText(starred ? `★ ${name}` : name, 40, y);
+    g.fillStyle = '#23232e'; g.font = `${starred ? 600 : 400} 16px ${F}`; g.fillText(a, 175, y); g.fillText(b, 380, y);
+    g.font = `600 20px ${F}`; g.fillText(rel, 345, y);
+  });
+  if (rec.star) { g.fillStyle = '#2f855a'; g.font = `13px ${F}`; g.fillText('★ = what you said you were testing', 40, 170 + rows.length * 38); }
+  // bars (side colours with a dark outline so they read on white)
+  const top = Math.max(rec.avg.A, rec.avg.B, 1) * 1.2, x0 = 600, base = 400, h = 240;
+  g.strokeStyle = '#ced4da'; g.beginPath(); g.moveTo(x0 - 20, base); g.lineTo(W - 40, base); g.stroke();
+  SIDES.forEach((sd, i) => {
+    const bh = rec.avg[sd] / top * h, x = x0 + i * 140;
+    g.fillStyle = SIDE_HEX[sd]; g.fillRect(x, base - bh, 90, bh); g.strokeStyle = '#4f4f59'; g.strokeRect(x + 0.5, base - bh + 0.5, 89, bh - 1);
+    g.fillStyle = '#23232e'; g.font = `600 18px ${F}`; g.textAlign = 'center'; g.fillText(num(rec.avg[sd]), x + 45, base - bh - 10);
+    g.font = `600 16px ${F}`; g.fillText(sd, x + 45, base + 24); g.textAlign = 'left';
+  });
+  g.fillStyle = '#6c757d'; g.font = `14px ${F}`; g.fillText('glow (brighter = more)', x0, base + 50);
+  // footer: the reveal's number when it was verified
+  let footer = `Run ${rec.n}: ${rec.diffs.length === 1 ? 'only one thing was different between A and B.' : rec.diffs.length ? `${rec.diffs.length} things were different between A and B.` : 'A and B were the same.'}`;
+  try { const b = X.build(rec.plan), row = window.PRISM_COUNTS?.[b.key]; if (row && row[0] === b.signature) footer += `  Your design became ${num(row[1] + row[2])} robot instructions.`; } catch { /* no number */ }
+  g.fillStyle = '#23232e'; g.font = `17px ${F}`; g.fillText(footer, 40, 500);
+  g.fillStyle = '#adb5bd'; g.font = `13px ${F}`; g.fillText('The proteins and results are a teaching model. The robot files use the format real biofoundry robots run.', 40, 560);
+  return { rec, imageDataUrl: c.toDataURL('image/png') };
+}
+function postSnapshot() {
+  if (!EMBEDDED) return;
+  const card = reportCard();
+  if (!card) return;                               // nothing run yet: nothing to keep
+  const { rec } = card;
+  log('snapshot', { run: rec.n });
+  window.parent.postMessage({ type: 'boop:artifact', title: 'My heat test', payload: {
+    imageDataUrl: card.imageDataUrl,
+    summary: { run: rec.n, challenge: rec.challenge, plan: rec.plan, diffs: rec.diffs, star: rec.star, avg: rec.avg, conclusion: rec.conclusion ?? null, trust: rec.trust ?? null },
+  } }, location.origin);
+}
+renderAll();
+// test hook for automated checks (no study data)
+if (EMBEDDED && !QS.has('research')) $('logbtn').classList.add('hidden');
+window.__lab = { st, choose, mark, startRun, finishLesson, PARTNERS, serializeState, reportCard, get measuresOn() { return MEASURES; }, get run() { return run; }, get modal() { return modalOpen; }, compilePlate, playlist, glowFor,
+  pose: (p, t) => view.camPose(p, t), DECK, LH, PLATE, THERMO, POSES, poseCam, thermoCam, lhCam, preset, tag,
+  boxes: () => { const bx = {}; sceneRoot.traverse(o => { const d = o.userData?.device; if (d) (bx[d] ||= new T.Box3()).union(new T.Box3().setFromObject(o)); }); const out = {}; for (const k in bx) out[k] = [bx[k].min.toArray().map(v => +v.toFixed(3)), bx[k].max.toArray().map(v => +v.toFixed(3))]; return out; }, paintTags, focusTag, deckCam, plateCam, platePos: () => platePos().toArray(),
+  answer: i => document.querySelector(`#modal [data-i="${i}"]`)?.click(), skip: () => $('skip').click(), cam: () => cam3 && cam3.position.toArray() };
+})();
+</script>
+</body>
+</html>
