@@ -349,8 +349,14 @@ function frame(now) {
 function kick() { if (!frameId && !paused) frameId = requestAnimationFrame(frame); }
 
 // The renderer hands its camera to OrbitControls; capture it there (view3d.js stays unmodified).
-let cam3 = null;
-if (T?.OrbitControls) { const Base = T.OrbitControls; T.OrbitControls = function (camera, dom) { cam3 = camera; return new Base(camera, dom); }; }
+let cam3 = null, orbit = null;
+// Free camera movement (drag to orbit, scroll to zoom, right-drag to pan) is off unless ?explore=1 or the
+// session manifest says `config: { explore: true }`: kids got lost inside machines, trackpad scrolls zoomed
+// by accident, and the guided camera stopped following the robot. Tapping a machine and the hover tags still
+// work (they are clicks, not drags). view3d.js only toggles `controls.enabled`, so these flags stay put.
+let EXPLORE = QS_EARLY.has('explore');
+function applyExplore() { if (orbit) { orbit.enableRotate = EXPLORE; orbit.enableZoom = EXPLORE; orbit.enablePan = EXPLORE; } }
+if (T?.OrbitControls) { const Base = T.OrbitControls; T.OrbitControls = function (camera, dom) { cam3 = camera; orbit = new Base(camera, dom); applyExplore(); return orbit; }; }
 const PANEL_W = 596;
 function frameViewport() {        // centre every camera preset in the area left of the panel
   if (!cam3) return;
@@ -447,13 +453,23 @@ function followTags() {                          // the arm's tag follows the pl
 // Hover: raycast the simulator's own device groups (the same ones its click-to-inspect uses).
 const hoverRay = T ? new T.Raycaster() : null;
 let hoverT = 0;
-$('lab').addEventListener('pointermove', e => {
-  const now = performance.now(); if (!cam3 || !sceneRoot || now - hoverT < 90) return; hoverT = now;
+// The first instrument under a screen point. Objects tagged as the plate are looked through: the
+// simulator's plate object spans the stations, so it sat in front of the thermocycler and colony picker.
+function deviceAt(x, y) {
+  if (!cam3 || !sceneRoot) return null;
   const r = $('lab').getBoundingClientRect();
-  hoverRay.setFromCamera(new T.Vector2((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1), cam3);
-  let found = null;
-  for (const hit of hoverRay.intersectObjects(sceneRoot.children, true)) { let o = hit.object; while (o && !o.userData.device) o = o.parent; if (o) { found = o.userData.device; break; } }
-  const k = found === 'plate' ? null : found && TAGS[found] ? found : null;
+  hoverRay.setFromCamera(new T.Vector2((x - r.left) / r.width * 2 - 1, -(y - r.top) / r.height * 2 + 1), cam3);
+  for (const hit of hoverRay.intersectObjects(sceneRoot.children, true)) {
+    let o = hit.object; while (o && !o.userData.device) o = o.parent;
+    if (o && o.userData.device !== 'plate') return o.userData.device;
+  }
+  return null;
+}
+let lastTap = null;   // where the last tap ended; the simulator's own click handler runs after this capture listener
+$('lab').addEventListener('pointerup', e => { lastTap = [e.clientX, e.clientY]; }, true);
+$('lab').addEventListener('pointermove', e => {
+  const now = performance.now(); if (now - hoverT < 90) return; hoverT = now;
+  const found = deviceAt(e.clientX, e.clientY), k = found && TAGS[found] ? found : null;
   if (k !== tag.hover) { tag.hover = k; paintTags(); }
 }, { passive: true });
 $('lab').addEventListener('pointerleave', () => { if (tag.hover) { tag.hover = null; paintTags(); } });
@@ -580,6 +596,9 @@ function next() {
     tw(1800, () => {}, () => next()); renderRunPanel(); kick(); return;
   }
   const ev = it.ev;
+  if (!run.autoCam && run.heldAt !== undefined && CAM_FOR[ev.target] && CAM_FOR[ev.target] !== run.heldAt) {
+    run.autoCam = true; run.heldAt = undefined; run.cam = null;          // the robot moved on: guide again
+  }
   say(kidSay(it), [run.groups.length > 1 ? `Plate ${run.plate}.` : 'Your protocol is running.', ev.action === 'incubate' ? 'Time is sped up.' : ''].filter(Boolean).join(' '));
   if (run.autoCam && CAM_FOR[ev.target] && CAM_FOR[ev.target] !== run.cam) { run.cam = CAM_FOR[ev.target]; if (run.cam === 'lh') lhCam(); else if (POSES[run.cam]) poseCam(run.cam); else preset(run.cam); }
   focusTag(TAG_OF[ev.target] || null);
@@ -691,8 +710,8 @@ $('skip').onclick = () => {
   for (const it of run.items) if (it.final) run.plateStates[it.plate] = it.finalState;
   queue = []; run.i = run.items.length; finishRun();
 };
-$('lab').addEventListener('pointerdown', () => { if (run && !run.done) run.autoCam = false; log('camera', { view: 'free' }); }, true);
-$('lab').addEventListener('wheel', () => { if (run && !run.done) run.autoCam = false; }, { passive: true, capture: true });
+$('lab').addEventListener('pointerdown', () => { if (!EXPLORE) return; if (run && !run.done) run.autoCam = false; log('camera', { view: 'free' }); }, true);
+$('lab').addEventListener('wheel', () => { if (!EXPLORE) return; if (run && !run.done) run.autoCam = false; }, { passive: true, capture: true });
 
 /* ---------------------------------------------------------------- pop-ups */
 let modalOpen = null;
@@ -1239,8 +1258,12 @@ function bindPanel() {
 function renderAll() { renderPlates(); renderPanel(); }
 $('tab-protocol').onclick = () => { st.tab = 'protocol'; log('tab', { tab: 'protocol' }); renderPanel(); };
 $('tab-notebook').onclick = () => { st.tab = 'notebook'; log('tab', { tab: 'notebook' }); renderPanel(); };
-$('cam-plate').onclick = () => { if (run && !run.done) run.autoCam = false; plateCam(); };
-$('cam-cell').onclick = () => { if (run && !run.done) run.autoCam = false; labCam(); };
+function chosenView() {                       // a view button during a run: hold it until the robot moves on
+  if (!run || run.done) return;
+  run.autoCam = false; run.heldAt = CAM_FOR[run.cur?.ev?.target] ?? run.cam ?? null;
+}
+$('cam-plate').onclick = () => { chosenView(); plateCam(); };
+$('cam-cell').onclick = () => { chosenView(); labCam(); };
 
 /* ---------------------------------------------------------------- boot */
 const LIQUID = { red: [216, 49, 43], blue: [33, 83, 207], fluorescein: [211, 229, 54], water: [214, 232, 246] };
@@ -1253,19 +1276,22 @@ else try {
     glowLevel: l => glowOf.get(l) ?? 0,
     css: name => ({ '--stage': '#12222b' })[name] || '',
     onPick: key => {
+      if (key === 'plate' && lastTap) key = deviceAt(...lastTap) || 'plate';   // look past the plate object
       const info = { lh: "OT-2 liquid handler. Red trough: the hot-spring microbe's protein. Blue trough: the pond microbe's protein. Yellow-green: glow reagent.",
         arm: 'PF400 robot arm: carries plates between machines.', reader: 'Hidex plate reader: shines blue light and measures the glow.',
-        thermo: 'Thermocycler: heats a whole plate to one temperature.', sealer: 'Sealer: puts a film on the plate so nothing dries out.', peeler: 'Peeler: takes the film off.' };
+        thermo: 'Thermocycler: heats a whole plate to one temperature.', sealer: 'Sealer: puts a film on the plate so nothing dries out.', peeler: 'Peeler: takes the film off.',
+        picker: 'Colony picker: picks single bacteria colonies from a dish. Not used in this test.', plate: 'The test plate: A and B are marked on it.' };
       say(info[key] || 'Part of the biofoundry.'); log('inspect', { device: key });
     },
   });
   view.ready.then(async () => {
     $('load').classList.add('hidden');
     view.resize(); frameViewport(); view.snap(); addTags(); labCam(); addPlateMarkers();
-    say('Welcome to the biofoundry.', 'Drag to look around. Scroll to zoom. Tap a machine to learn what it does.');
+    say('Welcome to the biofoundry.', EXPLORE ? 'Drag to look around. Scroll to zoom. Tap a machine to learn what it does.' : 'Tap a machine to learn what it does.');
     log('ready'); renderAll();
     const got = await hostRestore();
     MEASURES = got.config?.measures !== false && QS.get('measures') !== '0';
+    if (got.config?.explore === true) { EXPLORE = true; applyExplore(); }
     log('page-load', { session: SESSION, at: new Date().toISOString(), embedded: EMBEDDED, hostTimedOut: !!got.timedOut, config: got.config ?? {},
       instrument: INSTRUMENT, userAgent: navigator.userAgent, screen: [innerWidth, innerHeight] });
     host.started = true;
@@ -1375,7 +1401,7 @@ if (EMBEDDED && !QS.has('research')) $('logbtn').classList.add('hidden');
 window.__lab = { st, choose, mark, startRun, finishLesson, PARTNERS, serializeState, reportCard, get measuresOn() { return MEASURES; }, get run() { return run; }, get modal() { return modalOpen; }, compilePlate, playlist, glowFor,
   pose: (p, t) => view.camPose(p, t), DECK, LH, PLATE, THERMO, POSES, poseCam, thermoCam, lhCam, preset, tag,
   boxes: () => { const bx = {}; sceneRoot.traverse(o => { const d = o.userData?.device; if (d) (bx[d] ||= new T.Box3()).union(new T.Box3().setFromObject(o)); }); const out = {}; for (const k in bx) out[k] = [bx[k].min.toArray().map(v => +v.toFixed(3)), bx[k].max.toArray().map(v => +v.toFixed(3))]; return out; }, paintTags, focusTag, deckCam, plateCam, platePos: () => platePos().toArray(),
-  answer: i => document.querySelector(`#modal [data-i="${i}"]`)?.click(), skip: () => $('skip').click(), cam: () => cam3 && cam3.position.toArray() };
+  answer: i => document.querySelector(`#modal [data-i="${i}"]`)?.click(), skip: () => $('skip').click(), cam: () => cam3 && cam3.position.toArray(), get explore() { return EXPLORE; }, screenOf: (x, y, z) => { const v = new T.Vector3(x, y, z).project(cam3), r = $('lab').getBoundingClientRect(); return [Math.round((v.x + 1) / 2 * r.width), Math.round((1 - v.y) / 2 * r.height)]; }, get autoCam() { return run?.autoCam; } };
 })();
 </script>
 </body>
