@@ -90,7 +90,7 @@ const FACTOR = {
 const valueLabel = (f, v) => FACTOR[f].opts.find(o => o[0] === v)?.[1] ?? '___';
 const TESTING = { protein: 'Which microbe\'s protein works better', heat: 'Whether heat changes the glow', heatMin: 'Whether heating longer changes the glow', reagent: 'Whether more glow reagent makes more glow' };
 const PROTEIN = { hot: { long: "the hot-spring microbe's protein", lane: 'red', trough: 'red' }, pond: { long: "the pond microbe's protein", lane: 'blue', trough: 'blue' } };
-const PLATES = { 1: 3, 2: 3 };                  // plates per challenge
+const PLATES = { 1: 2, 2: 2 };                  // plates per challenge (v2: 2, to keep the session near 20 minutes)
 // Challenge 2: the lab partners' test. Two things besides the protein differ, and together they make the pond
 // protein look better, against the hot-spring hunch.
 const PARTNERS = { A: { protein: 'hot', heat: 70, heatMin: 15, reagent: 10 }, B: { protein: 'pond', heat: 70, heatMin: 5, reagent: 20 } };
@@ -552,8 +552,8 @@ async function startRun() {
   st.locked = false;
   let pl;
   try { pl = playlist(plan); } catch (e) { say('The robot could not run this plan.', e.message); log('run-failed', { error: e.message }); renderAll(); return; }
-  const probe = PROBES[(n - 1) % PROBES.length];
-  run = { n, plan, labels: { ...st.labels }, star: st.star, testing, predict, ...pl, i: -1, plate: 1, probe, probeIndex: pl.items.findIndex(probe.at),
+  const probe = st.challenge === 1 && runsNow().length === 0 ? PROBES[0] : null;   // v2: check-in on the first run only
+  run = { n, plan, labels: { ...st.labels }, star: st.star, testing, predict, ...pl, i: -1, plate: 1, probe, probeIndex: probe ? pl.items.findIndex(probe.at) : -1,
           answered: null, done: false, autoCam: true, plateStates: {}, started: performance.now() };
   log('run-start', { run: n, plan, labels: st.labels, star: st.star, diffs: diffs(plan), plates: pl.groups.length, testing: testing.value, prediction: predict?.value ?? null });
   disp = emptyDisp(); queue = []; paused = false; last = 0;
@@ -656,13 +656,19 @@ function showPlate(n) {
 async function askAfterResults() {
   const rec = st.runs.at(-1);
   const note = 'Your chart and protocol are on the right →';
-  const which = await ask({ id: 'conclusion', kicker: `Run ${rec.n} results`, title: 'Which protein still works after heating?', place: 'lab', note,
-    options: [{ value: 'hot', label: "The hot-spring microbe's protein", dot: 'bg-hot' }, { value: 'pond', label: "The pond microbe's protein", dot: 'bg-pond' }, { value: 'cant', label: "I can't tell from this test" }] });
-  const trust = await ask({ id: 'trust', kicker: `Run ${rec.n} results`, title: 'Can you trust this comparison?', place: 'lab', note,
-    options: [{ value: 'one', label: 'Yes. Only one thing was different.' }, { value: 'many', label: 'No. More than one thing was different.' },
-              { value: 'none', label: 'No. Nothing was different.' }, { value: 'unsure', label: "I'm not sure" }] });
+  // v2: one question carries both the conclusion and whether the comparison can be trusted.
+  const a = await ask({ id: 'result', kicker: `Run ${rec.n} results`, title: 'What does this test tell you?', place: 'lab', note,
+    options: [{ value: 'hot', label: "The hot-spring microbe's protein works better after heating.", dot: 'bg-hot' },
+              { value: 'pond', label: "The pond microbe's protein works better after heating.", dot: 'bg-pond' },
+              { value: 'many', label: "We can't tell. More than one thing was different." },
+              { value: 'none', label: "We can't tell. Nothing was different." },
+              { value: 'unsure', label: "I'm not sure" }] });
   const d = rec.diffs.length, expected = d === 1 ? 'one' : d === 0 ? 'none' : 'many';
-  rec.conclusion = which.value; rec.trust = trust.value; rec.trustMatches = trust.value === expected;
+  const which = { value: a.value === 'hot' || a.value === 'pond' ? a.value : 'cant' };
+  rec.answer = a.value;
+  rec.conclusion = which.value;
+  rec.trust = a.value === 'hot' || a.value === 'pond' ? 'one' : a.value;   // a protein answer = trusting the comparison
+  rec.trustMatches = rec.trust === expected;
   // Derived scores (evaluation-plan.md 4c). Valid: exactly one difference and it is the starred one.
   // Answers the question: protein is the only difference. Conclusion consistent with the evidence: for a
   // protein-only design, the protein whose side glowed more ("can't tell" also accepted when neither side was
@@ -673,7 +679,7 @@ async function askAfterResults() {
   rec.answersQuestion = proteinOnly;
   rec.confounds = rec.diffs.filter(f => f !== rec.star).length;
   rec.conclusionConsistent = proteinOnly ? which.value === brighter || (which.value === 'cant' && rec.plan.A.heat === 25) : which.value === 'cant';
-  log('results-answers', { run: rec.n, challenge: rec.challenge, conclusion: which.value, trust: trust.value, trustMatchesDesign: rec.trustMatches,
+  log('results-answers', { run: rec.n, challenge: rec.challenge, answer: a.value, conclusion: which.value, trust: rec.trust, trustMatchesDesign: rec.trustMatches,
     valid: rec.valid, answersQuestion: rec.answersQuestion, confounds: rec.confounds, conclusionConsistent: rec.conclusionConsistent });
   renderAll();
 }
@@ -725,7 +731,7 @@ function ask({ id, kicker, title, options, layout = 'list', light: lightBack = f
 /* ---------------------------------------------------------------- study measures (evaluation-plan.md, sections 3-5) */
 // Knowledge forms A (plants) and B (drying cloth): counterbalanced pre/post (?forms=AB or ?forms=BA fixes the order).
 // K1-K4 score the focal concept (RQ2, /4); K5 is the robot item (RQ4), scored separately.
-const INSTRUMENT = 'heat-test-measures-1';
+const INSTRUMENT = 'heat-test-measures-2';   // v2: shorter question set (evaluation-plan.md, December 10)
 // Study mode: on unless the session manifest entry says `config: { measures: false }` (README section 4)
 // or, standalone, ?measures=0. Set at boot from the host's config.
 let MEASURES = true;
@@ -851,18 +857,13 @@ function designTask() {
 }
 async function designAndExplain() {
   const d = await designTask();
-  const names = Object.fromEntries(Object.entries(DESIGN.rows).map(([k, [n]]) => [k, n.toLowerCase()]));
-  const opts = shuffled(Object.keys(DESIGN.rows), 'design-chips').map(k => ({ value: k, label: names[k] }));
-  const ch = await askMulti({ id: 'design-changed', kicker: 'Your turn · explain your plan', title: 'I changed …', options: opts, none: { value: 'nothing', label: 'nothing' } });
-  const kept = await askMulti({ id: 'design-kept', kicker: 'Your turn · explain your plan', title: 'I kept the same …', options: opts, none: { value: 'nothing', label: 'nothing' } });
+  // v2: the plan itself shows what was changed and kept (scored as `valid`/`confounds`); only the reason is asked.
   const bo = shuffled(['competing', 'equal', 'fast'], 'design-because');
   const BECAUSE = { competing: 'Then only the ball could explain a difference in bounce.', equal: 'Then both balls will bounce the same.', fast: 'Then the test is faster.' };
-  const because = await ask({ id: 'design-because', kicker: 'Your turn · explain your plan', title: '… because', options: [...bo.map(v => ({ value: v, label: BECAUSE[v] })), UNSURE] });
-  const same = (a, b) => a.length === b.length && a.every(x => b.includes(x));
-  const keptActual = Object.keys(DESIGN.rows).filter(r => !d.changed.includes(r));
-  const out = { ...d, explainChanged: ch.value, explainKept: kept.value, because: because.value, becauseOrder: bo,
-    changedMatches: same(ch.value.filter(v => v !== 'nothing'), d.changed), keptMatches: same(kept.value.filter(v => v !== 'nothing'), keptActual), becauseCorrect: because.value === 'competing' };
-  log('design-task', { valid: out.valid, confounds: out.confounds, changedMatches: out.changedMatches, keptMatches: out.keptMatches, becauseCorrect: out.becauseCorrect });
+  const because = await ask({ id: 'design-because', kicker: 'Your turn · your plan', title: 'Why should Ball 1 and Ball 2 get the same drop height and the same floor?',
+    options: [...bo.map(v => ({ value: v, label: BECAUSE[v] })), UNSURE] });
+  const out = { ...d, because: because.value, becauseOrder: bo, becauseCorrect: because.value === 'competing' };
+  log('design-task', { valid: out.valid, confounds: out.confounds, becauseCorrect: out.becauseCorrect });
   return out;
 }
 
@@ -872,25 +873,17 @@ async function designAndExplain() {
 const SURE = ['Not at all sure', 'A little sure', 'Somewhat sure', 'Quite sure', 'Very sure'];
 const AGREE = ['No', 'Not really', 'Not sure', 'Yes', 'Definitely yes'];
 const EFFICACY = [
-  { id: 'eff-change', t: 'I can choose one thing to change in a science test.' },
   { id: 'eff-same', t: 'I can choose what to keep the same so a comparison is fair.' },
-  { id: 'eff-explain', t: 'I can explain why a comparison can answer its question.' },
   { id: 'eff-robot', t: 'I can plan an experiment for a real lab robot.' },
 ];
+// v2: one card. Authenticity as a 3-item short form, one item per dimension (materials, methods,
+// innovation); presence; one interest item (the choice of the optional challenge is the behavioural measure).
 const EXPERIENCE = [
-  [{ id: 'auth-materials-1', t: 'The machines in this lab work like the ones real scientists use.' },
-   { id: 'auth-materials-2', t: 'The robot files I saw are the kind real labs use.' },
-   { id: 'auth-methods-1', t: 'I planned my test the way scientists plan experiments.' },
-   { id: 'auth-methods-2', t: 'I checked my results the way scientists do.' }],
-  [{ id: 'auth-innovation-1', t: 'This lab showed me new technology that scientists use today.' },
-   { id: 'auth-innovation-2', t: 'I learned about a new way to do science.' },
-   { id: 'agency', t: 'My choices changed what the robots did.' },
-   { id: 'presence', t: 'I felt like I was working in a real lab.' }],
-];
-const INTEREST = [
-  { id: 'si-triggered', t: 'This activity grabbed my attention.' },
-  { id: 'si-feeling-1', t: 'What I did today was interesting to me.' },
-  { id: 'si-feeling-2', t: 'I liked what I did in this activity.' },
+  { id: 'auth-materials', t: 'The machines in this lab work like the ones real scientists use.' },
+  { id: 'auth-methods', t: 'I planned my test the way scientists plan experiments.' },
+  { id: 'auth-innovation', t: 'This lab showed me new technology that scientists use today.' },
+  { id: 'presence', t: 'I felt like I was working in a real lab.' },
+  { id: 'interest', t: "I'd like to do another experiment like this." },
 ];
 function rateCard({ id, kicker, title, items, anchors }) {
   return new Promise(resolve => {
@@ -949,12 +942,7 @@ async function finishLesson() {
   st.measures.mapping = { value: mp.value, order: map, correct: mp.value === 'heating', ms: mp.ms };
   phase('end-ratings');
   st.measures.efficacyPost = await efficacy('post');
-  st.measures.experience = {};
-  for (const [i, items] of EXPERIENCE.entries()) {
-    const { ms, ...r } = await rateCard({ id: `experience-${i + 1}`, kicker: `About this lab · ${i + 1} of 2`, title: 'Do you agree?', items, anchors: AGREE });
-    Object.assign(st.measures.experience, r, { [`ms${i + 1}`]: ms });
-  }
-  st.measures.interest = await rateCard({ id: 'interest', kicker: 'Last one', title: 'Do you agree?', items: INTEREST, anchors: AGREE });
+  st.measures.experience = await rateCard({ id: 'experience', kicker: 'Last one · about this lab', title: 'Do you agree?', items: EXPERIENCE, anchors: AGREE });
   return endChoice();
 }
 async function endChoice() {
