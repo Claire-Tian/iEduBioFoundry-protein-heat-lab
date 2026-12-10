@@ -372,18 +372,40 @@ function cam(apply) {
   const wait = flyUntil - performance.now();
   if (wait > 0) camTimer = setTimeout(apply, wait + 30); else apply();
 }
+// Every camera change flies there instead of cutting: position and aim ease over ~0.7 s (like the
+// simulator's own presets, which fly for 0.65 s), rising a little mid-flight so the camera passes over
+// the machines rather than through them. A new move starts from wherever the current one has got to.
+// Reduced-motion users get the cut.
+let camFly = null;
+function flyTo(pos, target, ms = 700) {
+  if (!view) return;
+  if (reduceMotion || !cam3 || !orbit) { view.camPose(pos, target); return; }
+  const p0 = cam3.position.toArray(), q0 = orbit.target.toArray(), t0 = performance.now(), me = {};
+  const dist = Math.hypot(...pos.map((v, i) => v - p0[i]));
+  if (dist < 1e-4 && Math.hypot(...target.map((v, i) => v - q0[i])) < 1e-4) return;
+  const lift = Math.min(0.5, dist * 0.25);
+  const ease = t => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  camFly = me;
+  const step = now => {
+    if (camFly !== me) return;                    // a newer move took over
+    const k = Math.min(1, (now - t0) / ms), e = ease(k), up = Math.sin(Math.PI * k) * lift;
+    view.camPose(p0.map((v, i) => v + (pos[i] - v) * e + (i === 2 ? up : 0)), q0.map((v, i) => v + (target[i] - v) * e));
+    if (k < 1) requestAnimationFrame(step); else camFly = null;
+  };
+  requestAnimationFrame(step);
+}
 function preset(name) { cam(() => { view.setCam(name); flyUntil = performance.now() + 680; }); }
 function platePos() { const c = new T.Vector3(); view.debug.plate.getWorldPosition(c); return c; }
 // Oblique and below the OT-2 gantry beam (about 0.2 m above the plate), so the beam never hides the plate.
 const PLATE = { py: -0.25, pz: 0.19, ty: 0.01 };
-function plateCam() { if (!view?.debug.plate) return; cam(() => { const c = platePos(); view.camPose([c.x, c.y + PLATE.py, c.z + PLATE.pz], [c.x, c.y + PLATE.ty, c.z]); }); log('camera', { view: 'plate' }); }
+function plateCam() { if (!view?.debug.plate) return; cam(() => { const c = platePos(); flyTo([c.x, c.y + PLATE.py, c.z + PLATE.pz], [c.x, c.y + PLATE.ty, c.z]); }); log('camera', { view: 'plate' }); }
 // Wider: tips, troughs and plate in one frame, for the liquid-handling steps.
-function deckCam() { if (!view?.debug.plate) return; cam(() => { const c = platePos(); view.camPose([c.x + DECK.dx, c.y + DECK.py, c.z + DECK.pz], [c.x + DECK.dx, c.y + DECK.ty, c.z]); }); log('camera', { view: 'deck' }); }
+function deckCam() { if (!view?.debug.plate) return; cam(() => { const c = platePos(); flyTo([c.x + DECK.dx, c.y + DECK.py, c.z + DECK.pz], [c.x + DECK.dx, c.y + DECK.ty, c.z]); }); log('camera', { view: 'deck' }); }
 const DECK = { dx: -0.09, py: -0.6, pz: 0.34, ty: 0.04 };
 // The whole OT-2 (gantry, troughs, tips, plate), for the liquid-handling steps of a run.
 const LH = { dx: -0.06, py: -0.95, pz: 0.62, ty: 0.06, tz: 0.08 };
-function lhCam() { if (!view?.debug.plate) return; cam(() => { const c = platePos(); view.camPose([c.x + LH.dx, c.y + LH.py, c.z + LH.pz], [c.x + LH.dx, c.y + LH.ty, c.z + LH.tz]); }); log('camera', { view: 'lh' }); }
-function labCam() { focusTag(null); cam(() => view?.camPose([0.25, -2.7, 2.35], [0.12, -0.05, 0.1])); log('camera', { view: 'lab' }); }
+function lhCam() { if (!view?.debug.plate) return; cam(() => { const c = platePos(); flyTo([c.x + LH.dx, c.y + LH.py, c.z + LH.pz], [c.x + LH.dx, c.y + LH.ty, c.z + LH.tz]); }); log('camera', { view: 'lh' }); }
+function labCam() { focusTag(null); cam(() => flyTo([0.25, -2.7, 2.35], [0.12, -0.05, 0.1])); log('camera', { view: 'lab' }); }
 // The thermocycler seen from behind and to the right, so the parked PF400 arm is not between it and the camera.
 // Framed views of each instrument, from the side away from the PF400 arm, wide enough to show the whole machine
 // and its tag (the simulator's own presets for these are very close and at awkward angles).
@@ -397,7 +419,7 @@ const POSES = {
   whole:  { pos: [0.25, -2.7, 2.35], target: [0.12, -0.05, 0.1] },
 };
 const THERMO = POSES.thermo;
-function poseCam(k) { const p = POSES[k]; cam(() => view?.camPose(p.pos, p.target)); log('camera', { view: k }); }
+function poseCam(k) { const p = POSES[k]; cam(() => flyTo(p.pos, p.target)); log('camera', { view: k }); }
 function thermoCam() { poseCam('thermo'); }
 const CAM_OF_FACTOR = { protein: 'deck', heat: 'thermo', heatMin: 'thermo', reagent: 'deck' };
 function aimAt(f) {
